@@ -1,119 +1,124 @@
 
-import asyncio
-import hmac
 import os
-import struct
-import zlib
+import time
+import threading
+import logging
 from datetime import datetime, timezone
 
 import ccxt
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-
-# ============================================================
-# BINANCE AUTOTRADER IA - V4.0
-# Kraken Spot | BRL | PWA Android
-# Consulta pública de mercado + consulta privada de saldo
-# ORDENS REAIS DESATIVADAS
-# ============================================================
+# =========================================================
+# CONFIGURAÇÕES
+# =========================================================
 
 APP_NAME = "Binance AutoTrader IA"
-APP_VERSION = "4.0.0"
-EXCHANGE_NAME = "Kraken"
+APP_VERSION = "4.1.0"
 
+EXCHANGE_ID = "kraken"
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
-POLL_SECONDS = max(60, int(os.getenv("POLL_SECONDS", "60")))
-CANDLE_LIMIT = 250
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 
-# Pares pretendidos. A disponibilidade será verificada na Kraken.
-SYMBOLS = [
-    "BTC/BRL",
-    "ETH/BRL",
-    "ADA/BRL",
-    "SOL/BRL",
-]
+KRAKEN_API_KEY = os.getenv("KRAKEN_API_KEY", "")
+KRAKEN_API_SECRET = os.getenv("KRAKEN_API_SECRET", "")
+AUTOTRADER_ACCESS_TOKEN = os.getenv("AUTOTRADER_ACCESS_TOKEN", "")
 
-# Segurança: nenhuma ordem pode ser enviada nesta versão.
+# Trava de segurança: esta versão NÃO envia ordens.
 ORDERS_ENABLED = False
 
-# Token adicional para proteger a consulta privada da conta.
-# Configure AUTOTRADER_ACCESS_TOKEN no Render.
-APP_ACCESS_TOKEN = os.getenv("AUTOTRADER_ACCESS_TOKEN", "")
+TARGET_ASSETS = ["BTC", "ETH", "ADA", "SOL"]
+QUOTE_CURRENCY = "BRL"
 
-public_exchange = ccxt.kraken({
-    "enableRateLimit": True,
-    "timeout": 30000,
-})
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(APP_NAME)
 
-app = FastAPI(
-    title=APP_NAME,
-    version=APP_VERSION,
-)
+app = FastAPI(title=APP_NAME, version=APP_VERSION)
 
-running = False
-last_scan = None
-last_results = []
-last_error = None
+state_lock = threading.Lock()
+worker_thread = None
 
-scan_lock = asyncio.Lock()
-monitor_task = None
+state = {
+    "running": False,
+    "last_scan": None,
+    "last_error": None,
+    "results": [],
+}
 
 
-# ============================================================
-# CONEXÃO PRIVADA KRAKEN
-# ============================================================
+# =========================================================
+# CONEXÃO COM A KRAKEN
+# =========================================================
 
-def create_private_exchange():
-    api_key = os.getenv("KRAKEN_API_KEY")
-    api_secret = os.getenv("KRAKEN_API_SECRET")
-
-    if not api_key or not api_secret:
-        return None
-
+def public_exchange():
     return ccxt.kraken({
-        "apiKey": api_key,
-        "secret": api_secret,
         "enableRateLimit": True,
-        "timeout": 30000,
+        "timeout": 20000,
     })
 
 
-def verify_app_token(provided_token):
-    if not APP_ACCESS_TOKEN:
-        raise HTTPException(
-            status_code=503,
-            detail="AUTOTRADER_ACCESS_TOKEN não configurado no Render.",
-        )
+def private_exchange():
+    if not KRAKEN_API_KEY or not KRAKEN_API_SECRET:
+        raise RuntimeError("Configure KRAKEN_API_KEY e KRAKEN_API_SECRET no Render.")
 
-    if not provided_token or not hmac.compare_digest(
-        provided_token,
-        APP_ACCESS_TOKEN,
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Código de acesso inválido.",
-        )
+    return ccxt.kraken({
+        "apiKey": KRAKEN_API_KEY,
+        "secret": KRAKEN_API_SECRET,
+        "enableRateLimit": True,
+        "timeout": 20000,
+    })
 
 
-# ============================================================
+def get_supported_markets():
+    exchange = public_exchange()
+    markets = exchange.load_markets()
+
+    supported = {}
+
+    for asset in TARGET_ASSETS:
+        found = None
+
+        for symbol, market in markets.items():
+            if (
+                market.get("spot")
+                and market.get("base") == asset
+                and market.get("quote") == QUOTE_CURRENCY
+                and market.get("active", True)
+            ):
+                found = {
+                    "symbol": symbol,
+                    "base": asset,
+                    "quote": QUOTE_CURRENCY,
+                    "active": market.get("active", True),
+                    "minimum_amount": (market.get("limits") or {}).get("amount", {}).get("min"),
+                    "minimum_cost": (market.get("limits") or {}).get("cost", {}).get("min"),
+                    "precision": market.get("precision", {}),
+                }
+                break
+
+        supported[asset] = found
+
+    return supported
+
+
+# =========================================================
 # INDICADORES TÉCNICOS
-# ============================================================
+# =========================================================
 
-def ema(values, period):
+def calculate_ema(values, period):
     if len(values) < period:
         return None
 
-    result = sum(values[:period]) / period
-    alpha = 2 / (period + 1)
+    multiplier = 2 / (period + 1)
+    ema = sum(values[:period]) / period
 
-    for value in values[period:]:
-        result = value * alpha + result * (1 - alpha)
+    for price in values[period:]:
+        ema = (price * multiplier) + (ema * (1 - multiplier))
 
-    return result
+    return ema
 
 
-def rsi(values, period=14):
+def calculate_rsi(values, period=14):
     if len(values) <= period:
         return None
 
@@ -125,362 +130,295 @@ def rsi(values, period=14):
         gains.append(max(change, 0))
         losses.append(max(-change, 0))
 
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    average_gain = sum(gains[:period]) / period
+    average_loss = sum(losses[:period]) / period
 
     for i in range(period, len(gains)):
-        avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
+        average_gain = ((average_gain * (period - 1)) + gains[i]) / period
+        average_loss = ((average_loss * (period - 1)) + losses[i]) / period
 
-        avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
-
-    if avg_loss == 0:
+    if average_loss == 0:
         return 100.0
 
-    if avg_gain == 0:
-        return 0.0
-
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    relative_strength = average_gain / average_loss
+    return 100 - (100 / (1 + relative_strength))
 
 
-def analyze(closes):
-    if len(closes) < 205:
+def analyze_market(symbol):
+    exchange = public_exchange()
+
+    candles = exchange.fetch_ohlcv(
+        symbol,
+        timeframe=TIMEFRAME,
+        limit=220
+    )
+
+    if not candles or len(candles) < 202:
         return {
+            "symbol": symbol,
             "signal": "WAIT",
-            "reason": "Histórico insuficiente para os indicadores.",
+            "reason": "Dados insuficientes para análise."
         }
 
-    ema9 = ema(closes, 9)
-    ema21 = ema(closes, 21)
-    ema200 = ema(closes, 200)
-    rsi14 = rsi(closes, 14)
+    # Ignora o candle atual, que ainda pode estar em formação.
+    closed_candles = candles[:-1]
+    closes = [float(candle[4]) for candle in closed_candles]
 
-    price = closes[-1]
+    ema9 = calculate_ema(closes, 9)
+    ema21 = calculate_ema(closes, 21)
+    ema200 = calculate_ema(closes, 200)
+    rsi = calculate_rsi(closes, 14)
 
-    if any(value is None for value in [
-        ema9, ema21, ema200, rsi14
-    ]):
+    if None in (ema9, ema21, ema200, rsi):
         return {
+            "symbol": symbol,
             "signal": "WAIT",
-            "reason": "Não foi possível calcular os indicadores.",
+            "reason": "Não foi possível calcular os indicadores."
         }
 
-    if (
-        ema9 > ema21
-        and price > ema200
-        and 45 <= rsi14 <= 68
-    ):
-        signal = "BUY_SETUP"
-        reason = (
-            "Possível configuração técnica favorável. "
-            "Não representa recomendação nem ordem de compra."
-        )
+    last_price = closes[-1]
+
+    if ema9 > ema21 and last_price > ema200 and 50 <= rsi <= 68:
+        signal = "BUY_WATCH"
+        reason = "Tendência positiva. Sinal para avaliação manual."
+    elif ema9 < ema21 and last_price < ema200 and rsi < 50:
+        signal = "SELL_WATCH"
+        reason = "Tendência negativa. Sinal para avaliação manual."
     else:
         signal = "WAIT"
-        reason = "Condições técnicas de entrada não confirmadas."
+        reason = "Sem confirmação suficiente dos indicadores."
 
     return {
+        "symbol": symbol,
+        "price": last_price,
         "signal": signal,
         "reason": reason,
-        "ema9": round(ema9, 8),
-        "ema21": round(ema21, 8),
-        "ema200": round(ema200, 8),
-        "rsi14": round(rsi14, 2),
+        "indicators": {
+            "EMA9": round(ema9, 8),
+            "EMA21": round(ema21, 8),
+            "EMA200": round(ema200, 8),
+            "RSI14": round(rsi, 2),
+        },
+        "timeframe": TIMEFRAME,
+        "candle_time": datetime.fromtimestamp(
+            closed_candles[-1][0] / 1000,
+            tz=timezone.utc
+        ).isoformat(),
     }
 
 
-# ============================================================
-# MERCADOS DISPONÍVEIS
-# ============================================================
+# =========================================================
+# VARREDURA DO MERCADO
+# =========================================================
 
-def load_kraken_markets():
-    return public_exchange.load_markets()
+def scan_all():
+    results = []
+    supported = get_supported_markets()
 
-
-def get_market_information():
-    markets = load_kraken_markets()
-    result = []
-
-    for symbol in SYMBOLS:
-        market = markets.get(symbol)
+    for asset in TARGET_ASSETS:
+        market = supported.get(asset)
 
         if not market:
-            result.append({
-                "symbol": symbol,
-                "available": False,
-                "reason": "Par não encontrado na lista de mercados CCXT.",
+            results.append({
+                "symbol": f"{asset}/{QUOTE_CURRENCY}",
+                "signal": "UNAVAILABLE",
+                "reason": "Par Spot em BRL não encontrado na Kraken."
             })
             continue
 
-        limits = market.get("limits") or {}
-        precision = market.get("precision") or {}
-        amount_limits = limits.get("amount") or {}
-        cost_limits = limits.get("cost") or {}
-
-        result.append({
-            "symbol": symbol,
-            "available": market.get("active") is not False,
-            "base": market.get("base"),
-            "quote": market.get("quote"),
-            "minimum_amount": amount_limits.get("min"),
-            "maximum_amount": amount_limits.get("max"),
-            "minimum_cost": cost_limits.get("min"),
-            "amount_precision": precision.get("amount"),
-            "price_precision": precision.get("price"),
-        })
-
-    return result
-
-
-# ============================================================
-# ANÁLISE DE MERCADO
-# ============================================================
-
-def scan_market():
-    global last_scan, last_results, last_error
-
-    results = []
-
-    try:
-        markets = load_kraken_markets()
-    except Exception as error:
-        last_error = "Falha ao carregar mercados da Kraken."
-        raise RuntimeError(last_error) from error
-
-    for symbol in SYMBOLS:
         try:
-            market = markets.get(symbol)
+            result = analyze_market(market["symbol"])
+            result["minimum_amount"] = market["minimum_amount"]
+            result["minimum_cost"] = market["minimum_cost"]
+            results.append(result)
 
-            if not market or market.get("active") is False:
-                raise ValueError(
-                    "Par BRL indisponível ou inativo na Kraken: " + symbol
-                )
-
-            candles = public_exchange.fetch_ohlcv(
-                symbol,
-                timeframe=TIMEFRAME,
-                limit=CANDLE_LIMIT,
-            )
-
-            if not candles or len(candles) < 206:
-                raise ValueError(
-                    "Histórico insuficiente de candles para " + symbol
-                )
-
-            # Ignora o candle mais recente, que pode estar aberto.
-            closed_candles = candles[:-1]
-
-            closes = [
-                float(candle[4])
-                for candle in closed_candles
-            ]
-
-            ticker = public_exchange.fetch_ticker(symbol)
-            analysis = analyze(closes)
-
+        except Exception as exc:
+            logger.exception("Erro ao analisar %s", market["symbol"])
             results.append({
-                "symbol": symbol,
-                "price": ticker.get("last"),
-                "change_24h": ticker.get("percentage"),
-                "signal": analysis["signal"],
-                "reason": analysis["reason"],
-                "indicators": {
-                    key: value
-                    for key, value in analysis.items()
-                    if key not in ("signal", "reason")
-                },
-                "quote_currency": "BRL",
-                "source": EXCHANGE_NAME,
-            })
-
-        except Exception as error:
-            results.append({
-                "symbol": symbol,
-                "price": None,
-                "change_24h": None,
+                "symbol": market["symbol"],
                 "signal": "ERROR",
-                "reason": str(error),
-                "indicators": {},
-                "quote_currency": "BRL",
-                "source": EXCHANGE_NAME,
+                "reason": str(exc)[:250]
             })
 
-    last_results = results
-    last_scan = datetime.now(timezone.utc).isoformat()
-
-    errors = [
-        item for item in results
-        if item["signal"] == "ERROR"
-    ]
-
-    last_error = (
-        f"{len(errors)} ativo(s) com erro."
-        if errors else None
-    )
+    with state_lock:
+        state["results"] = results
+        state["last_scan"] = datetime.now(timezone.utc).isoformat()
+        state["last_error"] = None
 
     return results
 
 
-async def safe_scan():
-    async with scan_lock:
-        return await asyncio.to_thread(scan_market)
+# =========================================================
+# MONITORAMENTO AUTOMÁTICO
+# =========================================================
 
-
-# ============================================================
-# MONITORAMENTO
-# ============================================================
-
-async def monitoring_loop():
-    global running, last_error
-
-    try:
-        while running:
-            try:
-                await safe_scan()
-            except Exception as error:
-                last_error = str(error)
-
-            if not running:
+def monitoring_loop():
+    while True:
+        with state_lock:
+            if not state["running"]:
                 break
 
-            await asyncio.sleep(POLL_SECONDS)
+        try:
+            scan_all()
+        except Exception as exc:
+            logger.exception("Erro na varredura")
+            with state_lock:
+                state["last_error"] = str(exc)[:250]
 
-    except asyncio.CancelledError:
+        time.sleep(max(POLL_SECONDS, 30))
+
+    with state_lock:
+        state["running"] = False
+
+
+# =========================================================
+# ROTAS PRINCIPAIS
+# =========================================================
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return HTMLResponse(PAGE)
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "online",
+        "application": APP_NAME,
+        "version": APP_VERSION,
+        "data_source": "Kraken",
+        "quote_currency": QUOTE_CURRENCY,
+        "pwa_enabled": True,
+        "orders_enabled": ORDERS_ENABLED,
+    }
+
+
+@app.get("/api/status")
+def get_status():
+    with state_lock:
+        return {
+            "running": state["running"],
+            "last_scan": state["last_scan"],
+            "last_error": state["last_error"],
+            "results": state["results"],
+            "exchange": "Kraken",
+            "mode": "spot_read_only",
+            "orders_enabled": ORDERS_ENABLED,
+            "timeframe": TIMEFRAME,
+        }
+
+
+@app.get("/api/markets")
+def markets():
+    try:
+        return {
+            "exchange": "Kraken",
+            "quote": QUOTE_CURRENCY,
+            "markets": get_supported_markets(),
+        }
+    except Exception as exc:
+        logger.exception("Erro ao consultar mercados")
+        raise HTTPException(status_code=502, detail="Não foi possível consultar os mercados da Kraken.")
+
+
+@app.get("/api/scan")
+def scan():
+    try:
+        return {"results": scan_all()}
+    except Exception:
+        logger.exception("Erro na varredura")
+        raise HTTPException(status_code=502, detail="Falha ao consultar o mercado da Kraken.")
+
+
+@app.post("/api/start")
+def start_monitoring():
+    global worker_thread
+
+    with state_lock:
+        if state["running"]:
+            return {"status": "already_running"}
+
+        state["running"] = True
+        state["last_error"] = None
+
+    worker_thread = threading.Thread(
+        target=monitoring_loop,
+        daemon=True
+    )
+    worker_thread.start()
+
+    return {
+        "status": "started",
+        "message": "Monitoramento iniciado. Nenhuma ordem será enviada."
+    }
+
+
+@app.post("/api/stop")
+def stop_monitoring():
+    with state_lock:
+        state["running"] = False
+
+    return {"status": "stopping"}
+
+
+# =========================================================
+# CONSULTA DE SALDO PRIVADO
+# =========================================================
+
+@app.get("/api/account")
+def account(x_app_token: str = Header(default="")):
+    if not AUTOTRADER_ACCESS_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="Configure AUTOTRADER_ACCESS_TOKEN no Render."
+        )
+
+    if x_app_token != AUTOTRADER_ACCESS_TOKEN:
+        raise HTTPException(status_code=401, detail="Token do aplicativo inválido.")
+
+    try:
+        exchange = private_exchange()
+        balance = exchange.fetch_balance()
+
+        assets = ["BRL", "BTC", "ETH", "ADA", "SOL"]
+        result = {}
+
+        for asset in assets:
+            item = balance.get(asset) or {}
+            result[asset] = {
+                "free": float(item.get("free") or 0),
+                "used": float(item.get("used") or 0),
+                "total": float(item.get("total") or 0),
+            }
+
+        return {
+            "exchange": "Kraken",
+            "account_type": "Spot",
+            "balances": result,
+            "orders_enabled": ORDERS_ENABLED,
+        }
+
+    except HTTPException:
         raise
-
-
-# ============================================================
-# ÍCONES PNG DO PWA
-# ============================================================
-
-def make_icon_png(size):
-    pixels = bytearray(size * size * 4)
-
-    background = (16, 24, 39, 255)
-    gold = (240, 185, 11, 255)
-    white = (255, 255, 255, 255)
-
-    for i in range(0, len(pixels), 4):
-        pixels[i:i + 4] = bytes(background)
-
-    def set_pixel(x, y, color):
-        if 0 <= x < size and 0 <= y < size:
-            pos = (y * size + x) * 4
-            pixels[pos:pos + 4] = bytes(color)
-
-    def circle(cx, cy, radius, color):
-        r2 = radius * radius
-
-        for y in range(
-            max(0, cy - radius),
-            min(size, cy + radius + 1),
-        ):
-            for x in range(
-                max(0, cx - radius),
-                min(size, cx + radius + 1),
-            ):
-                if (x - cx) ** 2 + (y - cy) ** 2 <= r2:
-                    set_pixel(x, y, color)
-
-    def line(x1, y1, x2, y2, thickness, color):
-        steps = max(abs(x2 - x1), abs(y2 - y1), 1)
-        radius = max(1, thickness // 2)
-
-        for step in range(steps + 1):
-            x = round(x1 + (x2 - x1) * step / steps)
-            y = round(y1 + (y2 - y1) * step / steps)
-            circle(x, y, radius, color)
-
-    p = size / 512
-
-    points = [
-        (100, 350),
-        (190, 250),
-        (260, 300),
-        (390, 140),
-    ]
-
-    for a, b in zip(points, points[1:]):
-        line(
-            round(a[0] * p),
-            round(a[1] * p),
-            round(b[0] * p),
-            round(b[1] * p),
-            max(5, round(28 * p)),
-            gold,
+    except Exception:
+        logger.exception("Falha na consulta de saldo")
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível consultar o saldo. Confira as credenciais e permissões da API."
         )
 
-    line(
-        round(325 * p),
-        round(140 * p),
-        round(390 * p),
-        round(140 * p),
-        max(5, round(28 * p)),
-        gold,
-    )
 
-    line(
-        round(390 * p),
-        round(140 * p),
-        round(390 * p),
-        round(205 * p),
-        max(5, round(28 * p)),
-        gold,
-    )
-
-    for x, y in points[1:3]:
-        circle(
-            round(x * p),
-            round(y * p),
-            max(3, round(16 * p)),
-            white,
-        )
-
-    raw = b"".join(
-        b"\x00" + bytes(
-            pixels[y * size * 4:(y + 1) * size * 4]
-        )
-        for y in range(size)
-    )
-
-    def chunk(kind, data):
-        body = kind + data
-        return (
-            struct.pack(">I", len(data))
-            + body
-            + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
-        )
-
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(
-        b"IHDR",
-        struct.pack(">2I5B", size, size, 8, 6, 0, 0, 0),
-    )
-    png += chunk(b"IDAT", zlib.compress(raw))
-    png += chunk(b"IEND", b"")
-
-    return png
-
-
-ICON_192 = make_icon_png(192)
-ICON_512 = make_icon_png(512)
-
-
-# ============================================================
-# PWA MANIFEST E ÍCONES
-# ============================================================
+# =========================================================
+# PWA
+# =========================================================
 
 @app.get("/manifest.webmanifest")
-async def manifest():
-    return JSONResponse({
+def manifest():
+    data = {
         "id": "/",
         "name": APP_NAME,
         "short_name": "AutoTrader IA",
-        "description": "Análise de criptomoedas pela Kraken.",
+        "description": "Análise técnica de criptomoedas.",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
@@ -489,863 +427,249 @@ async def manifest():
         "theme_color": "#101827",
         "icons": [
             {
-                "src": "/icon-192.png",
-                "sizes": "192x192",
-                "type": "image/png",
-                "purpose": "any",
-            },
-            {
-                "src": "/icon-512.png",
-                "sizes": "512x512",
-                "type": "image/png",
-                "purpose": "any maskable",
-            },
-        ],
-    })
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            }
+        ]
+    }
+    return JSONResponse(data, media_type="application/manifest+json")
 
 
-@app.get("/icon-192.png")
-async def icon_192():
-    return Response(
-        content=ICON_192,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+@app.get("/icon.svg")
+def icon():
+    svg = """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+      <rect width="512" height="512" rx="110" fill="#101827"/>
+      <path d="M95 330 L190 230 L260 285 L405 120"
+        fill="none" stroke="#35d39a" stroke-width="34"
+        stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M330 120 H405 V195"
+        fill="none" stroke="#35d39a" stroke-width="34"
+        stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="95" cy="330" r="18" fill="#ffffff"/>
+    </svg>
+    """
+    return Response(content=svg, media_type="image/svg+xml")
 
-
-@app.get("/icon-512.png")
-async def icon_512():
-    return Response(
-        content=ICON_512,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
-
-
-# ============================================================
-# SERVICE WORKER
-# ============================================================
 
 @app.get("/sw.js")
-async def service_worker():
+def service_worker():
     js = """
-const CACHE = "autotrader-ia-v4";
-const FILES = [
-    "/",
-    "/manifest.webmanifest",
-    "/icon-192.png",
-    "/icon-512.png"
-];
+    const CACHE_NAME = "autotrader-ia-v410";
+    const FILES = ["/", "/manifest.webmanifest", "/icon.svg"];
 
-self.addEventListener("install", event => {
-    event.waitUntil(
-        caches.open(CACHE).then(cache => cache.addAll(FILES))
-    );
-    self.skipWaiting();
-});
+    self.addEventListener("install", event => {
+      event.waitUntil(
+        caches.open(CACHE_NAME).then(cache => cache.addAll(FILES))
+      );
+      self.skipWaiting();
+    });
 
-self.addEventListener("activate", event => {
-    event.waitUntil(
+    self.addEventListener("activate", event => {
+      event.waitUntil(
         caches.keys().then(keys =>
-            Promise.all(
-                keys.filter(key => key !== CACHE)
-                    .map(key => caches.delete(key))
-            )
+          Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
         )
-    );
-    self.clients.claim();
-});
+      );
+      self.clients.claim();
+    });
 
-self.addEventListener("fetch", event => {
-    const request = event.request;
-    const url = new URL(request.url);
+    self.addEventListener("fetch", event => {
+      if (event.request.method !== "GET") return;
+      const url = new URL(event.request.url);
+      if (url.pathname.startsWith("/api/")) return;
 
-    if (
-        request.method !== "GET" ||
-        url.origin !== self.location.origin ||
-        url.pathname.startsWith("/api/")
-    ) {
-        return;
-    }
-
-    event.respondWith(
-        fetch(request).then(response => {
-            if (response.ok) {
-                const copy = response.clone();
-                caches.open(CACHE).then(cache => {
-                    cache.put(request, copy);
-                });
-            }
-            return response;
-        }).catch(async () => {
-            const cached = await caches.match(request);
-            if (cached) return cached;
-            return caches.match("/");
-        })
-    );
-});
-"""
-
+      event.respondWith(
+        fetch(event.request).catch(() => caches.match(event.request))
+      );
+    });
+    """
     return Response(
         content=js,
         media_type="application/javascript",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Service-Worker-Allowed": "/"}
     )
 
 
-# ============================================================
-# PAINEL WEB / ANDROID
-# ============================================================
+# =========================================================
+# INTERFACE DO APLICATIVO
+# =========================================================
 
-HTML = r"""
+PAGE = r"""
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#101827">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="/icon-192.png">
-
 <title>Binance AutoTrader IA</title>
-
 <style>
-:root {
-    color-scheme: dark;
-    --gold: #f0b90b;
-    --bg: #0b1220;
-    --panel: #131f31;
-    --border: #26364d;
-    --muted: #aab8cc;
-}
-
-* { box-sizing: border-box; }
-
-body {
-    margin: 0;
-    padding: 16px;
-    padding-bottom: 35px;
-    background: var(--bg);
-    color: white;
-    font-family: Arial, sans-serif;
-}
-
-main {
-    width: 100%;
-    max-width: 900px;
-    margin: auto;
-}
-
-header {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin: 8px 0 18px;
-}
-
-.logo {
-    width: 52px;
-    height: 52px;
-    border-radius: 14px;
-}
-
-h1 {
-    color: var(--gold);
-    font-size: 23px;
-    margin: 0;
-}
-
-.subtitle {
-    margin: 5px 0 0;
-    color: var(--muted);
-    font-size: 13px;
-}
-
-.notice {
-    background: #332a16;
-    border: 1px solid #705a24;
-    padding: 15px;
-    border-radius: 12px;
-    margin: 18px 0;
-    line-height: 1.5;
-    font-size: 14px;
-}
-
-.card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 16px;
-    overflow-wrap: anywhere;
-}
-
-.grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 12px;
-    margin-top: 15px;
-}
-
-.actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 9px;
-}
-
-button {
-    width: 100%;
-    border: 0;
-    border-radius: 10px;
-    padding: 14px 10px;
-    font-size: 13px;
-    font-weight: bold;
-    background: var(--gold);
-    color: #111;
-    cursor: pointer;
-    min-height: 46px;
-}
-
-button:disabled {
-    opacity: .55;
-    cursor: wait;
-}
-
-.secondary {
-    background: #26364d;
-    color: white;
-}
-
-.install {
-    display: none;
-    margin-top: 10px;
-    background: #65e6a5;
-}
-
-input {
-    width: 100%;
-    padding: 13px;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-    background: #0b1220;
-    color: white;
-    margin: 8px 0;
-    font-size: 15px;
-}
-
-.price {
-    font-size: 22px;
-    font-weight: bold;
-    margin: 12px 0;
-}
-
-.buy { color: #65e6a5; font-weight: bold; }
-.wait { color: #ffdf91; font-weight: bold; }
-.error { color: #ff7777; font-weight: bold; }
-
-.small {
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-}
-
-footer {
-    color: var(--muted);
-    text-align: center;
-    font-size: 11px;
-    margin-top: 25px;
-}
-
-h2, h3 { margin-top: 25px; }
-
-@media (max-width: 430px) {
-    body { padding: 13px; }
-    h1 { font-size: 20px; }
-    .actions { grid-template-columns: 1fr; }
-    .price { font-size: 20px; }
-}
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#edf3ff;font-family:Arial,sans-serif}
+header{padding:20px;background:#101827;border-bottom:1px solid #26344a}
+h1{font-size:21px;margin:0 0 7px}
+small{color:#9eacc2}
+main{padding:15px;max-width:850px;margin:auto}
+.card{background:#141f30;border:1px solid #26344a;border-radius:13px;padding:16px;margin-bottom:13px}
+.status{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e7ad45;margin-right:7px}
+button{border:0;border-radius:9px;padding:13px 16px;font-weight:bold;background:#35d39a;color:#071a16;margin:5px 4px 5px 0}
+button.secondary{background:#34445c;color:white}
+button:disabled{opacity:.5}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #354761;background:#0b1220;color:white;margin:7px 0}
+.result{border-top:1px solid #29384e;padding:12px 0}
+.signal{font-weight:bold;color:#35d39a}
+.wait{color:#e7ad45}
+.error{color:#ff7777}
+pre{white-space:pre-wrap;word-break:break-word;color:#b9c9df}
+footer{color:#91a1b8;font-size:12px;padding:10px 0 25px}
 </style>
 </head>
-
 <body>
-<main>
-
 <header>
-    <img class="logo" src="/icon-192.png" alt="Ícone do aplicativo">
-    <div>
-        <h1>Binance AutoTrader IA</h1>
-        <p class="subtitle">Kraken Spot • Versão 4.0 • BRL</p>
-    </div>
+<h1>Binance AutoTrader IA</h1>
+<small>Kraken Spot • Mercado em BRL • Versão 4.1.0</small>
 </header>
-
-<div class="notice">
-    <strong>PROTEÇÃO ATIVA</strong><br>
-    Esta versão consulta mercados e saldo privado.
-    Compras e vendas reais permanecem desativadas.
+<main>
+<div class="card status">
+<div><span class="dot"></span><strong id="connection">Verificando conexão...</strong></div>
+<div id="version">v4.1.0</div>
 </div>
 
-<div class="actions">
-    <button id="scanBtn" onclick="scan()">ANALISAR MERCADO</button>
-    <button class="secondary" onclick="loadMarkets()">VERIFICAR PARES BRL</button>
-    <button class="secondary" onclick="start()">INICIAR MONITORAMENTO</button>
-    <button class="secondary" onclick="stop()">PAUSAR MONITORAMENTO</button>
-</div>
-
-<button class="install" id="installBtn" onclick="installApp()">
-    INSTALAR APLICATIVO
-</button>
-
-<h2>Conta Kraken</h2>
 <div class="card">
-    <p class="small">
-        Para consultar seu saldo, informe o código de acesso configurado
-        no Render. Ele será mantido somente na memória desta página.
-    </p>
-    <input
-        id="accessToken"
-        type="password"
-        autocomplete="off"
-        placeholder="Código de acesso do aplicativo"
-    >
-    <button class="secondary" onclick="loadAccount()">
-        CONSULTAR SALDO REAL
-    </button>
-    <div id="accountResult" class="small">
-        Saldo ainda não consultado.
-    </div>
+<h3>Monitoramento do mercado</h3>
+<p><small>Ativos: BTC, ETH, ADA e SOL. Período: 15 minutos.</small></p>
+<button onclick="scan()">Analisar agora</button>
+<button onclick="startBot()">Iniciar monitoramento</button>
+<button class="secondary" onclick="stopBot()">Parar</button>
+<p id="botstatus"><small>Monitoramento parado.</small></p>
 </div>
 
-<h2>Pares BRL</h2>
-<div id="markets" class="grid">
-    <div class="card">Aguardando verificação...</div>
+<div class="card">
+<h3>Resultados da análise</h3>
+<div id="results"><small>Clique em Analisar agora para consultar o mercado.</small></div>
 </div>
 
-<h2>Ativos monitorados</h2>
-<div id="cards" class="grid">
-    <div class="card">Aguardando análise...</div>
+<div class="card">
+<h3>Consultar saldo da Kraken</h3>
+<small>Use um token do aplicativo configurado nas variáveis do Render.</small>
+<input id="token" type="password" placeholder="Token do aplicativo">
+<button onclick="getAccount()">Consultar saldo</button>
+<div id="account"></div>
 </div>
 
-<h3>Status do sistema</h3>
-<div id="status" class="card small">
-    Conectando...
+<div class="card">
+<h3>Segurança</h3>
+<p><small>Esta versão é somente leitura. Não envia ordens de compra ou venda e não utiliza alavancagem.</small></p>
+<p><strong>Ordens reais:</strong> DESATIVADAS</p>
 </div>
-
-<p id="updated" class="small"></p>
 
 <footer>
-    Binance AutoTrader IA • Kraken Spot<br>
-    Ferramenta experimental de análise. Não garante resultados financeiros.
+Os sinais são indicadores técnicos, não garantem resultados. Verifique os mercados e as taxas antes de qualquer operação.
 </footer>
-
 </main>
-
 <script>
-let installPrompt = null;
-
-const installButton = document.getElementById("installBtn");
-
-window.addEventListener("beforeinstallprompt", event => {
-    event.preventDefault();
-    installPrompt = event;
-    installButton.style.display = "block";
-});
-
-window.addEventListener("appinstalled", () => {
-    installPrompt = null;
-    installButton.style.display = "none";
-    setStatus("Aplicativo instalado no dispositivo.");
-});
-
-async function installApp() {
-    if (!installPrompt) {
-        setStatus("Use o menu do Chrome e escolha Instalar app ou Adicionar à tela inicial.");
-        return;
-    }
-
-    installPrompt.prompt();
-    await installPrompt.userChoice;
-    installPrompt = null;
-    installButton.style.display = "none";
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js"));
 }
 
-async function request(path, method = "GET", headers = {}) {
-    const response = await fetch(path, {
-        method,
-        headers: {
-            "Accept": "application/json",
-            ...headers
-        }
-    });
-
-    let data;
-
-    try {
-        data = await response.json();
-    } catch {
-        throw new Error("Resposta inválida do servidor.");
-    }
-
-    if (!response.ok) {
-        throw new Error(data.detail || "Erro na consulta.");
-    }
-
-    return data;
+async function request(url, options={}) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "Erro na solicitação.");
+  return data;
 }
 
-function setStatus(message) {
-    document.getElementById("status").textContent = message;
+async function health() {
+  try {
+    const data = await request("/api/health");
+    document.getElementById("connection").textContent =
+      data.status === "online" ? "Sistema online • Kraken" : "Sistema indisponível";
+    document.getElementById("version").textContent = "v" + data.version;
+  } catch(e) {
+    document.getElementById("connection").textContent = "Falha na conexão";
+  }
 }
 
-function formatNumber(value, digits = 8) {
-    if (value === null || value === undefined || !Number.isFinite(Number(value))) {
-        return "—";
-    }
+function showResults(items) {
+  const area = document.getElementById("results");
+  if (!items || !items.length) {
+    area.innerHTML = "<small>Nenhum resultado disponível.</small>";
+    return;
+  }
 
-    return Number(value).toLocaleString("pt-BR", {
-        maximumFractionDigits: digits
-    });
-}
+  area.innerHTML = items.map(item => {
+    let cls = "wait";
+    if (item.signal === "BUY_WATCH") cls = "signal";
+    if (item.signal === "ERROR" || item.signal === "UNAVAILABLE") cls = "error";
 
-function formatBRL(value) {
-    if (value === null || value === undefined || !Number.isFinite(Number(value))) {
-        return "—";
-    }
-
-    return Number(value).toLocaleString("pt-BR", {
-        style: "currency",
-        currency: "BRL"
-    });
-}
-
-function makeElement(tag, className, text) {
-    const element = document.createElement(tag);
-    element.className = className || "";
-    element.textContent = text || "";
-    return element;
-}
-
-function render(results) {
-    const cards = document.getElementById("cards");
-    cards.replaceChildren();
-
-    for (const item of results) {
-        const card = makeElement("div", "card", "");
-
-        card.appendChild(
-            makeElement("strong", "", item.symbol || "Ativo")
-        );
-
-        card.appendChild(
-            makeElement("div", "price", formatBRL(item.price))
-        );
-
-        let signalText = "AGUARDAR";
-        let signalClass = "wait";
-
-        if (item.signal === "BUY_SETUP") {
-            signalText = "POSSÍVEL SETUP";
-            signalClass = "buy";
-        }
-
-        if (item.signal === "ERROR") {
-            signalText = "ERRO";
-            signalClass = "error";
-        }
-
-        card.appendChild(makeElement("div", signalClass, signalText));
-        card.appendChild(makeElement("p", "small", item.reason || ""));
-
-        if (item.change_24h !== null && item.change_24h !== undefined) {
-            const change = Number(item.change_24h);
-            const changeText = Number.isFinite(change)
-                ? change.toLocaleString("pt-BR", {maximumFractionDigits: 2}) + "%"
-                : "—";
-
-            card.appendChild(
-                makeElement("p", "small", "Variação 24h: " + changeText)
-            );
-        }
-
-        if (item.indicators) {
-            const indicators = item.indicators;
-
-            card.appendChild(
-                makeElement(
-                    "p",
-                    "small",
-                    "EMA 9: " + formatNumber(indicators.ema9) +
-                    " | EMA 21: " + formatNumber(indicators.ema21)
-                )
-            );
-
-            card.appendChild(
-                makeElement(
-                    "p",
-                    "small",
-                    "EMA 200: " + formatNumber(indicators.ema200) +
-                    " | RSI: " + formatNumber(indicators.rsi14, 2)
-                )
-            );
-        }
-
-        card.appendChild(makeElement("p", "small", "Fonte: Kraken"));
-        cards.appendChild(card);
-    }
+    return `<div class="result">
+      <strong>${item.symbol}</strong>
+      <span class="${cls}"> — ${item.signal}</span>
+      <p>${item.reason || ""}</p>
+      ${item.price !== undefined ? `<small>Preço: ${Number(item.price).toLocaleString("pt-BR")}</small>` : ""}
+      ${item.indicators ? `<pre>EMA 9: ${item.indicators.EMA9}
+EMA 21: ${item.indicators.EMA21}
+EMA 200: ${item.indicators.EMA200}
+RSI 14: ${item.indicators.RSI14}</pre>` : ""}
+    </div>`;
+  }).join("");
 }
 
 async function scan() {
-    const button = document.getElementById("scanBtn");
-    button.disabled = true;
-    button.textContent = "ANALISANDO...";
-    setStatus("Consultando dados públicos da Kraken...");
-
-    try {
-        const data = await request("/api/scan", "POST");
-        render(data.results || []);
-
-        if (data.last_scan) {
-            document.getElementById("updated").textContent =
-                "Última análise: " +
-                new Date(data.last_scan).toLocaleString("pt-BR");
-        }
-
-        const errors = (data.results || []).filter(
-            item => item.signal === "ERROR"
-        ).length;
-
-        setStatus(
-            errors
-                ? "Análise concluída com " + errors + " ativo(s) com erro."
-                : "Análise concluída. Ordens reais desativadas."
-        );
-
-    } catch (error) {
-        setStatus(error.message);
-    } finally {
-        button.disabled = false;
-        button.textContent = "ANALISAR MERCADO";
-    }
+  const area = document.getElementById("results");
+  area.textContent = "Consultando a Kraken...";
+  try {
+    const data = await request("/api/scan");
+    showResults(data.results);
+  } catch(e) {
+    area.textContent = e.message;
+  }
 }
 
-async function loadMarkets() {
-    const container = document.getElementById("markets");
-    container.replaceChildren(makeElement("div", "card", "Consultando mercados..."));
-
-    try {
-        const data = await request("/api/markets");
-        container.replaceChildren();
-
-        for (const market of data.markets || []) {
-            const card = makeElement("div", "card", "");
-            card.appendChild(makeElement("strong", "", market.symbol));
-
-            card.appendChild(
-                makeElement(
-                    market.available ? "p" : "p",
-                    market.available ? "buy" : "error",
-                    market.available ? "Disponível" : "Indisponível"
-                )
-            );
-
-            if (market.minimum_amount !== null && market.minimum_amount !== undefined) {
-                card.appendChild(
-                    makeElement("p", "small", "Mínimo em quantidade: " + market.minimum_amount)
-                );
-            }
-
-            if (market.minimum_cost !== null && market.minimum_cost !== undefined) {
-                card.appendChild(
-                    makeElement("p", "small", "Mínimo em valor: " + market.minimum_cost)
-                );
-            }
-
-            container.appendChild(card);
-        }
-
-        setStatus("Consulta de mercados concluída. Nenhuma ordem foi enviada.");
-
-    } catch (error) {
-        container.replaceChildren(makeElement("div", "card error", error.message));
-        setStatus(error.message);
-    }
+async function startBot() {
+  try {
+    const data = await request("/api/start", {method:"POST"});
+    document.getElementById("botstatus").textContent = data.message || data.status;
+  } catch(e) {
+    document.getElementById("botstatus").textContent = e.message;
+  }
 }
 
-async function loadAccount() {
-    const token = document.getElementById("accessToken").value.trim();
-    const result = document.getElementById("accountResult");
-
-    if (!token) {
-        result.textContent = "Informe o código de acesso configurado no Render.";
-        return;
-    }
-
-    result.textContent = "Consultando conta Kraken...";
-
-    try {
-        const data = await request(
-            "/api/account",
-            "GET",
-            {"X-App-Token": token}
-        );
-
-        result.replaceChildren(
-            makeElement("p", "buy", "Conta Kraken conectada.")
-        );
-
-        for (const asset of data.assets || []) {
-            const line = makeElement(
-                "p",
-                "small",
-                asset.currency +
-                " | Disponível: " + formatNumber(asset.free) +
-                " | Em uso: " + formatNumber(asset.used) +
-                " | Total: " + formatNumber(asset.total)
-            );
-            result.appendChild(line);
-        }
-
-        result.appendChild(
-            makeElement("p", "small", "Consulta somente leitura. Ordens desativadas.")
-        );
-
-    } catch (error) {
-        result.textContent = error.message;
-    }
+async function stopBot() {
+  try {
+    await request("/api/stop", {method:"POST"});
+    document.getElementById("botstatus").textContent = "Solicitação para parar enviada.";
+  } catch(e) {
+    document.getElementById("botstatus").textContent = e.message;
+  }
 }
 
-async function start() {
-    try {
-        const data = await request("/api/start", "POST");
-        setStatus(data.message);
-    } catch (error) {
-        setStatus(error.message);
-    }
-}
-
-async function stop() {
-    try {
-        const data = await request("/api/stop", "POST");
-        setStatus(data.message);
-    } catch (error) {
-        setStatus(error.message);
-    }
-}
-
-async function refreshStatus() {
-    try {
-        const data = await request("/api/status");
-
-        if (data.results && data.results.length) {
-            render(data.results);
-        }
-
-        setStatus(
-            data.running
-                ? "Monitoramento ativo. Ordens reais desativadas."
-                : "Sistema online. Monitoramento pausado."
-        );
-
-        if (data.last_scan) {
-            document.getElementById("updated").textContent =
-                "Última análise: " +
-                new Date(data.last_scan).toLocaleString("pt-BR");
-        }
-
-    } catch (error) {
-        setStatus(error.message);
-    }
-}
-
-if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-        navigator.serviceWorker.register("/sw.js")
-            .catch(error => console.error("Erro no Service Worker:", error));
+async function getAccount() {
+  const token = document.getElementById("token").value;
+  const area = document.getElementById("account");
+  area.textContent = "Consultando saldo...";
+  try {
+    const data = await request("/api/account", {
+      headers: {"X-App-Token": token}
     });
+    area.innerHTML = "<pre>" + JSON.stringify(data.balances, null, 2) + "</pre>";
+  } catch(e) {
+    area.textContent = e.message;
+  }
 }
 
-refreshStatus();
-loadMarkets();
-setInterval(refreshStatus, 20000);
+health();
 </script>
-
 </body>
 </html>
 """
 
 
-# ============================================================
-# ROTAS PRINCIPAIS
-# ============================================================
-
-@app.get("/", response_class=HTMLResponse)
-async def home():
-    return HTML
-
-
-@app.get("/api/health")
-async def health():
-    return {
-        "status": "online",
-        "application": APP_NAME,
-        "version": APP_VERSION,
-        "data_source": EXCHANGE_NAME,
-        "quote_currency": "BRL",
-        "pwa_enabled": True,
-        "private_api_configured": bool(
-            os.getenv("KRAKEN_API_KEY")
-            and os.getenv("KRAKEN_API_SECRET")
-        ),
-        "app_access_token_configured": bool(APP_ACCESS_TOKEN),
-        "orders_enabled": ORDERS_ENABLED,
-    }
-
-
-@app.get("/api/status")
-async def status():
-    return {
-        "running": running,
-        "mode": "market_data_and_private_balance_read_only",
-        "exchange": EXCHANGE_NAME,
-        "symbols": SYMBOLS,
-        "timeframe": TIMEFRAME,
-        "poll_seconds": POLL_SECONDS,
-        "last_scan": last_scan,
-        "results": last_results,
-        "error": last_error,
-        "orders_enabled": ORDERS_ENABLED,
-        "message": (
-            "Dados públicos e consulta privada de saldo. "
-            "Envio de ordens desativado."
-        ),
-    }
-
-
-@app.get("/api/markets")
-async def markets():
-    try:
-        result = await asyncio.to_thread(get_market_information)
-
-        return {
-            "exchange": EXCHANGE_NAME,
-            "quote_currency": "BRL",
-            "markets": result,
-            "orders_enabled": ORDERS_ENABLED,
-        }
-
-    except Exception as error:
-        raise HTTPException(
-            status_code=502,
-            detail="Falha ao consultar mercados da Kraken: " + str(error),
-        )
-
-
-@app.get("/api/account")
-async def account(x_app_token: str = Header(default="")):
-    verify_app_token(x_app_token)
-
-    private_exchange = create_private_exchange()
-
-    if private_exchange is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Configure KRAKEN_API_KEY e KRAKEN_API_SECRET no Render.",
-        )
-
-    try:
-        balance = await asyncio.to_thread(
-            private_exchange.fetch_balance
-        )
-
-        assets = []
-
-        for currency in ["BRL", "BTC", "ETH", "ADA", "SOL"]:
-            free = float((balance.get("free") or {}).get(currency) or 0)
-            used = float((balance.get("used") or {}).get(currency) or 0)
-            total = float((balance.get("total") or {}).get(currency) or 0)
-
-            assets.append({
-                "currency": currency,
-                "free": free,
-                "used": used,
-                "total": total,
-            })
-
-        return {
-            "connected": True,
-            "exchange": EXCHANGE_NAME,
-            "mode": "read_only",
-            "assets": assets,
-            "orders_enabled": False,
-        }
-
-    except Exception:
-        # Não devolve detalhes internos ou credenciais ao navegador.
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "Não foi possível consultar a conta. "
-                "Verifique as permissões da API e os logs privados do Render."
-            ),
-        )
-
-
-@app.post("/api/scan")
-async def scan():
-    try:
-        results = await safe_scan()
-
-        return {
-            "results": results,
-            "last_scan": last_scan,
-            "exchange": EXCHANGE_NAME,
-            "quote_currency": "BRL",
-            "orders_enabled": ORDERS_ENABLED,
-        }
-
-    except Exception as error:
-        raise HTTPException(
-            status_code=502,
-            detail=str(error),
-        )
-
-
-@app.post("/api/start")
-async def start():
-    global running, monitor_task
-
-    if running and monitor_task and not monitor_task.done():
-        return {
-            "running": True,
-            "message": "Monitoramento já está ativo.",
-        }
-
-    running = True
-    monitor_task = asyncio.create_task(monitoring_loop())
-
-    return {
-        "running": True,
-        "message": "Monitoramento iniciado. Ordens reais continuam desativadas.",
-    }
-
-
-@app.post("/api/stop")
-async def stop():
-    global running, monitor_task
-
-    running = False
-
-    if monitor_task and not monitor_task.done():
-        monitor_task.cancel()
-
-    monitor_task = None
-
-    return {
-        "running": False,
-        "message": "Monitoramento pausado.",
-    }
+@app.on_event("shutdown")
+def shutdown_event():
+    with state_lock:
+        state["running"] = False
