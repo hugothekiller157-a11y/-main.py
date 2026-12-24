@@ -1,21 +1,22 @@
 
 import os
 import json
-import sqlite3
 import asyncio
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 
 import ccxt
+import psycopg
+from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # =========================================================
-# AUTOTRADER IA v4.3.1 — KRAKEN SPOT SIMULADOR
+# AUTOTRADER IA v4.4.0 — KRAKEN SPOT SIMULADOR + NEON
 # =========================================================
 
-APP_VERSION = "4.3.1"
+APP_VERSION = "4.4.0"
 QUOTE = "USD"
 TIMEFRAME = "15m"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
@@ -29,21 +30,20 @@ ALLOCATION_PER_ASSET = 0.225
 STOP_LOSS_PERCENT = 0.02
 TAKE_PROFIT_PERCENT = 0.04
 
-# Taxa estimada, configurável por variável de ambiente.
 FEE_PERCENT = float(os.getenv("FEE_PERCENT", "0.0026"))
 
 STOP_LOSS_COOLDOWN_MINUTES = 45
 SCAN_INTERVAL = 60
 MIN_ORDER_USD = 1.00
 
-# Ordens reais bloqueadas.
+# Ordens reais permanecem bloqueadas.
 ORDERS_ENABLED = False
 
 API_KEY = os.getenv("KRAKEN_API_KEY", "")
 API_SECRET = os.getenv("KRAKEN_API_SECRET", "")
 ACCESS_TOKEN = os.getenv("AUTOTRADER_ACCESS_TOKEN", "")
 
-DB_FILE = os.getenv("SIM_DB_PATH", "autotrader_sim.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 if not 0 <= FEE_PERCENT < 0.1:
     raise ValueError("FEE_PERCENT inválido.")
@@ -65,59 +65,152 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+# =========================================================
+# BANCO DE DADOS POSTGRESQL — NEON
+# =========================================================
+
+class Database:
+    """
+    Adaptador simples para manter compatibilidade com as
+    consultas SQL utilizadas na versão anterior do projeto.
+    """
+
+    def __init__(self, database_url):
+        self.database_url = database_url
+        self.connection = None
+
+    def connect(self):
+        if self.connection is not None:
+            try:
+                if not self.connection.closed:
+                    return
+            except Exception:
+                pass
+
+        self.connection = psycopg.connect(
+            self.database_url,
+            row_factory=dict_row,
+            connect_timeout=20
+        )
+
+    def execute(self, sql, params=()):
+        self.connect()
+
+        sql = sql.replace("?", "%s")
+
+        # Compatibilidade com a instrução SQLite anterior.
+        if "INSERT OR REPLACE INTO cooldowns" in sql:
+            sql = """
+                INSERT INTO cooldowns
+                (asset, until_at, reason)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (asset)
+                DO UPDATE SET
+                    until_at = EXCLUDED.until_at,
+                    reason = EXCLUDED.reason
+            """
+
+        try:
+            return self.connection.execute(sql, params)
+
+        except psycopg.OperationalError:
+            # Tenta restabelecer a conexão se o Neon
+            # tiver encerrado uma conexão inativa.
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+
+            self.connection = None
+            self.connect()
+
+            return self.connection.execute(sql, params)
+
+    def commit(self):
+        self.connect()
+        self.connection.commit()
+
+    def close(self):
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+
+            self.connection = None
+
+
 def connect_db():
     global db
 
-    db = sqlite3.connect(DB_FILE, check_same_thread=False)
-    db.row_factory = sqlite3.Row
+    if not DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL não configurada no Render."
+        )
 
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS wallet (
-        id INTEGER PRIMARY KEY CHECK(id=1),
-        cash REAL NOT NULL,
-        initial_usd REAL NOT NULL,
-        initial_brl REAL NOT NULL,
-        fx REAL NOT NULL
-    );
+    db = Database(DATABASE_URL)
+    db.connect()
 
-    CREATE TABLE IF NOT EXISTS positions (
-        asset TEXT PRIMARY KEY,
-        symbol TEXT NOT NULL,
-        quantity REAL NOT NULL,
-        entry_price REAL NOT NULL,
-        stop_price REAL NOT NULL,
-        take_price REAL NOT NULL,
-        invested REAL NOT NULL,
-        opened_at TEXT NOT NULL
-    );
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS wallet (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            cash DOUBLE PRECISION NOT NULL,
+            initial_usd DOUBLE PRECISION NOT NULL,
+            initial_brl DOUBLE PRECISION NOT NULL,
+            fx DOUBLE PRECISION NOT NULL
+        )
+    """)
 
-    CREATE TABLE IF NOT EXISTS trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        asset TEXT NOT NULL,
-        side TEXT NOT NULL,
-        price REAL NOT NULL,
-        quantity REAL NOT NULL,
-        fee REAL NOT NULL,
-        pnl REAL NOT NULL,
-        reason TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS positions (
+            asset TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            quantity DOUBLE PRECISION NOT NULL,
+            entry_price DOUBLE PRECISION NOT NULL,
+            stop_price DOUBLE PRECISION NOT NULL,
+            take_price DOUBLE PRECISION NOT NULL,
+            invested DOUBLE PRECISION NOT NULL,
+            opened_at TEXT NOT NULL
+        )
+    """)
 
-    CREATE TABLE IF NOT EXISTS cooldowns (
-        asset TEXT PRIMARY KEY,
-        until_at TEXT NOT NULL,
-        reason TEXT NOT NULL
-    );
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id BIGSERIAL PRIMARY KEY,
+            asset TEXT NOT NULL,
+            side TEXT NOT NULL,
+            price DOUBLE PRECISION NOT NULL,
+            quantity DOUBLE PRECISION NOT NULL,
+            fee DOUBLE PRECISION NOT NULL,
+            pnl DOUBLE PRECISION NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            asset TEXT PRIMARY KEY,
+            until_at TEXT NOT NULL,
+            reason TEXT NOT NULL
+        )
     """)
 
     db.commit()
 
+    print("Banco PostgreSQL Neon conectado e tabelas verificadas.")
+
+
+# =========================================================
+# CÂMBIO E CARTEIRA
+# =========================================================
 
 def get_usd_brl():
     configured = os.getenv("USD_BRL_RATE")
 
     if configured:
         rate = float(configured)
+
         if rate > 0:
             return rate
 
@@ -125,7 +218,7 @@ def get_usd_brl():
 
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "AutoTraderIA/4.3.1"}
+        headers={"User-Agent": "AutoTraderIA/4.4.0"}
     )
 
     with urllib.request.urlopen(request, timeout=12) as response:
@@ -145,19 +238,29 @@ def initialize_wallet():
     ).fetchone()
 
     if existing:
+        print("Carteira existente encontrada no Neon.")
         return
 
     fx = get_usd_brl()
     initial_usd = INITIAL_CAPITAL_BRL / fx
 
     db.execute(
-        """INSERT INTO wallet
+        """
+        INSERT INTO wallet
         (id, cash, initial_usd, initial_brl, fx)
-        VALUES (1, ?, ?, ?, ?)""",
-        (initial_usd, initial_usd, INITIAL_CAPITAL_BRL, fx)
+        VALUES (1, %s, %s, %s, %s)
+        """,
+        (
+            initial_usd,
+            initial_usd,
+            INITIAL_CAPITAL_BRL,
+            fx
+        )
     )
 
     db.commit()
+
+    print("Carteira virtual inicializada.")
 
 
 def wallet_data():
@@ -171,6 +274,10 @@ def wallet_data():
 
     return wallet, positions
 
+
+# =========================================================
+# INDICADORES TÉCNICOS
+# =========================================================
 
 def ema(values, period):
     if len(values) < period:
@@ -213,6 +320,7 @@ def rsi(values, period=14):
         return 100.0
 
     rs = avg_gain / avg_loss
+
     return 100 - (100 / (1 + rs))
 
 
@@ -224,22 +332,36 @@ def analyze(candles):
     closes = [float(c[4]) for c in candles[:-1]]
 
     price = closes[-1]
+
     ema9 = ema(closes, 9)
     ema21 = ema(closes, 21)
     ema200 = ema(closes, 200)
     rsi14 = rsi(closes, 14)
 
-    if any(x is None for x in (ema9, ema21, ema200, rsi14)):
-        raise ValueError("Não foi possível calcular os indicadores.")
+    if any(
+        x is None
+        for x in (ema9, ema21, ema200, rsi14)
+    ):
+        raise ValueError(
+            "Não foi possível calcular os indicadores."
+        )
 
     signal = "AGUARDAR"
     reason = "Sem confirmação suficiente."
 
-    if ema9 > ema21 and price > ema200 and 50 <= rsi14 < 70:
+    if (
+        ema9 > ema21
+        and price > ema200
+        and 50 <= rsi14 < 70
+    ):
         signal = "COMPRA"
         reason = "Tendência positiva e RSI favorável."
 
-    elif ema9 < ema21 and price < ema200 and 30 < rsi14 <= 50:
+    elif (
+        ema9 < ema21
+        and price < ema200
+        and 30 < rsi14 <= 50
+    ):
         signal = "VENDA"
         reason = "Tendência negativa e RSI favorável."
 
@@ -260,9 +382,13 @@ def analyze(candles):
     }
 
 
+# =========================================================
+# CONTROLE DE COOLDOWN
+# =========================================================
+
 def get_active_cooldown(asset):
     row = db.execute(
-        "SELECT * FROM cooldowns WHERE asset=?",
+        "SELECT * FROM cooldowns WHERE asset=%s",
         (asset,)
     ).fetchone()
 
@@ -279,26 +405,32 @@ def get_active_cooldown(asset):
             return row
 
         db.execute(
-            "DELETE FROM cooldowns WHERE asset=?",
+            "DELETE FROM cooldowns WHERE asset=%s",
             (asset,)
         )
+
         db.commit()
 
         return None
 
     except Exception:
         db.execute(
-            "DELETE FROM cooldowns WHERE asset=?",
+            "DELETE FROM cooldowns WHERE asset=%s",
             (asset,)
         )
+
         db.commit()
 
         return None
 
 
+# =========================================================
+# FECHAMENTO DE POSIÇÃO SIMULADA
+# =========================================================
+
 def close_position(asset, price, reason):
     position = db.execute(
-        "SELECT * FROM positions WHERE asset=?",
+        "SELECT * FROM positions WHERE asset=%s",
         (asset,)
     ).fetchone()
 
@@ -306,6 +438,7 @@ def close_position(asset, price, reason):
         return None
 
     quantity = float(position["quantity"])
+
     gross = quantity * price
     fee = gross * FEE_PERCENT
     net = gross - fee
@@ -314,32 +447,50 @@ def close_position(asset, price, reason):
     pnl = net - entry_cost
 
     db.execute(
-        "UPDATE wallet SET cash=cash+? WHERE id=1",
+        "UPDATE wallet SET cash=cash+%s WHERE id=1",
         (net,)
     )
 
     db.execute(
-        """INSERT INTO trades
+        """
+        INSERT INTO trades
         (asset, side, price, quantity, fee, pnl, reason, created_at)
-        VALUES (?, 'VENDA', ?, ?, ?, ?, ?, ?)""",
-        (asset, price, quantity, fee, pnl, reason, now())
+        VALUES (%s, 'VENDA', %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            asset,
+            price,
+            quantity,
+            fee,
+            pnl,
+            reason,
+            now()
+        )
     )
 
     db.execute(
-        "DELETE FROM positions WHERE asset=?",
+        "DELETE FROM positions WHERE asset=%s",
         (asset,)
     )
 
     if reason == "STOP_LOSS":
         until = (
             datetime.now(timezone.utc)
-            + timedelta(minutes=STOP_LOSS_COOLDOWN_MINUTES)
+            + timedelta(
+                minutes=STOP_LOSS_COOLDOWN_MINUTES
+            )
         ).isoformat()
 
         db.execute(
-            """INSERT OR REPLACE INTO cooldowns
+            """
+            INSERT INTO cooldowns
             (asset, until_at, reason)
-            VALUES (?, ?, ?)""",
+            VALUES (%s, %s, %s)
+            ON CONFLICT (asset)
+            DO UPDATE SET
+                until_at = EXCLUDED.until_at,
+                reason = EXCLUDED.reason
+            """,
             (asset, until, reason)
         )
 
@@ -357,21 +508,31 @@ def close_position(asset, price, reason):
     }
 
 
+# =========================================================
+# MOTOR DE SIMULAÇÃO
+# =========================================================
+
 def process_simulation(asset, symbol, price, signal):
     position = db.execute(
-        "SELECT * FROM positions WHERE asset=?",
+        "SELECT * FROM positions WHERE asset=%s",
         (asset,)
     ).fetchone()
 
     if position:
         if price <= position["stop_price"]:
-            return close_position(asset, price, "STOP_LOSS")
+            return close_position(
+                asset, price, "STOP_LOSS"
+            )
 
         if price >= position["take_price"]:
-            return close_position(asset, price, "TAKE_PROFIT")
+            return close_position(
+                asset, price, "TAKE_PROFIT"
+            )
 
         if signal == "VENDA":
-            return close_position(asset, price, "SINAL_VENDA")
+            return close_position(
+                asset, price, "SINAL_VENDA"
+            )
 
         return None
 
@@ -399,13 +560,19 @@ def process_simulation(asset, symbol, price, signal):
     available = float(wallet["cash"])
 
     # Teto total por ativo, incluindo taxa de compra.
-    max_total_per_asset = initial_usd * ALLOCATION_PER_ASSET
+    max_total_per_asset = (
+        initial_usd * ALLOCATION_PER_ASSET
+    )
 
     # Reserva mínima de 10% do capital inicial.
     reserve_usd = initial_usd * RESERVE_PERCENT
     spendable = max(0.0, available - reserve_usd)
 
-    total_cost = min(max_total_per_asset, spendable)
+    total_cost = min(
+        max_total_per_asset,
+        spendable
+    )
+
     investment = total_cost / (1 + FEE_PERCENT)
 
     if investment < MIN_ORDER_USD:
@@ -423,15 +590,17 @@ def process_simulation(asset, symbol, price, signal):
         return None
 
     db.execute(
-        "UPDATE wallet SET cash=cash-? WHERE id=1",
+        "UPDATE wallet SET cash=cash-%s WHERE id=1",
         (total_cost,)
     )
 
     db.execute(
-        """INSERT INTO positions
+        """
+        INSERT INTO positions
         (asset, symbol, quantity, entry_price,
          stop_price, take_price, invested, opened_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
         (
             asset,
             symbol,
@@ -445,10 +614,19 @@ def process_simulation(asset, symbol, price, signal):
     )
 
     db.execute(
-        """INSERT INTO trades
+        """
+        INSERT INTO trades
         (asset, side, price, quantity, fee, pnl, reason, created_at)
-        VALUES (?, 'COMPRA', ?, ?, ?, 0, ?, ?)""",
-        (asset, price, quantity, fee, "SINAL_COMPRA", now())
+        VALUES (%s, 'COMPRA', %s, %s, %s, 0, %s, %s)
+        """,
+        (
+            asset,
+            price,
+            quantity,
+            fee,
+            "SINAL_COMPRA",
+            now()
+        )
     )
 
     db.commit()
@@ -465,17 +643,24 @@ def process_simulation(asset, symbol, price, signal):
     }
 
 
+# =========================================================
+# ANÁLISE DOS MERCADOS
+# =========================================================
+
 async def scan_markets():
     global last_scan, last_results
 
     if db is None:
-        raise RuntimeError("Banco de simulação indisponível.")
+        raise RuntimeError(
+            "Banco de simulação indisponível."
+        )
 
     async with simulation_lock:
         results = []
 
-        # Uma consulta de mercados por varredura.
-        markets = exchange.load_markets()
+        markets = await asyncio.to_thread(
+            exchange.load_markets
+        )
 
         for asset in ASSETS:
             symbol = f"{asset}/{QUOTE}"
@@ -488,9 +673,12 @@ async def scan_markets():
                     or not market.get("spot")
                     or market.get("active") is False
                 ):
-                    raise ValueError("Par Spot indisponível ou inativo.")
+                    raise ValueError(
+                        "Par Spot indisponível ou inativo."
+                    )
 
-                candles = exchange.fetch_ohlcv(
+                candles = await asyncio.to_thread(
+                    exchange.fetch_ohlcv,
                     symbol,
                     timeframe=TIMEFRAME,
                     limit=220
@@ -541,13 +729,21 @@ async def monitor_loop():
             raise
 
         except Exception as error:
-            print("Erro no monitoramento:", str(error))
+            print(
+                "Erro no monitoramento:",
+                str(error)
+            )
 
         try:
             await asyncio.sleep(SCAN_INTERVAL)
+
         except asyncio.CancelledError:
             raise
 
+
+# =========================================================
+# INICIALIZAÇÃO DO APLICATIVO
+# =========================================================
 
 @asynccontextmanager
 async def lifespan(app):
@@ -557,8 +753,12 @@ async def lifespan(app):
 
     try:
         initialize_wallet()
+
     except Exception as error:
-        print("Carteira não inicializada:", str(error))
+        print(
+            "Carteira não inicializada:",
+            str(error)
+        )
 
     yield
 
@@ -569,8 +769,12 @@ async def lifespan(app):
 
         try:
             await monitor_task
+
         except asyncio.CancelledError:
             pass
+
+    if db:
+        db.close()
 
 
 app = FastAPI(
@@ -580,10 +784,18 @@ app = FastAPI(
 )
 
 
+# =========================================================
+# PÁGINA PRINCIPAL
+# =========================================================
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return HTMLResponse(HTML_PAGE)
 
+
+# =========================================================
+# STATUS
+# =========================================================
 
 @app.get("/api/health")
 async def health():
@@ -593,6 +805,7 @@ async def health():
         "version": APP_VERSION,
         "exchange": "kraken",
         "quote_currency": QUOTE,
+        "database": "PostgreSQL Neon",
         "time": now()
     }
 
@@ -605,22 +818,33 @@ async def status():
         "exchange": "Kraken",
         "market_type": "Spot",
         "quote_currency": QUOTE,
+        "database": "PostgreSQL Neon",
         "assets": ASSETS,
         "timeframe": TIMEFRAME,
         "running": running,
         "orders_enabled": ORDERS_ENABLED,
         "simulation_enabled": True,
         "reserve_percent": RESERVE_PERCENT * 100,
-        "allocation_per_asset_percent": ALLOCATION_PER_ASSET * 100,
-        "stop_loss_cooldown_minutes": STOP_LOSS_COOLDOWN_MINUTES,
+        "allocation_per_asset_percent": (
+            ALLOCATION_PER_ASSET * 100
+        ),
+        "stop_loss_cooldown_minutes": (
+            STOP_LOSS_COOLDOWN_MINUTES
+        ),
         "last_scan": last_scan
     }
 
 
+# =========================================================
+# MERCADOS DISPONÍVEIS
+# =========================================================
+
 @app.get("/api/markets")
 async def markets():
     try:
-        loaded = exchange.load_markets()
+        loaded = await asyncio.to_thread(
+            exchange.load_markets
+        )
 
         return {
             "exchange": "Kraken",
@@ -631,8 +855,12 @@ async def markets():
                     "symbol": f"{asset}/{QUOTE}",
                     "available": (
                         f"{asset}/{QUOTE}" in loaded
-                        and bool(loaded[f"{asset}/{QUOTE}"].get("spot"))
-                        and loaded[f"{asset}/{QUOTE}"].get("active") is not False
+                        and bool(
+                            loaded[f"{asset}/{QUOTE}"].get("spot")
+                        )
+                        and loaded[
+                            f"{asset}/{QUOTE}"
+                        ].get("active") is not False
                     )
                 }
                 for asset in ASSETS
@@ -640,8 +868,15 @@ async def markets():
         }
 
     except Exception as error:
-        raise HTTPException(503, str(error)[:250])
+        raise HTTPException(
+            503,
+            str(error)[:250]
+        )
 
+
+# =========================================================
+# ANÁLISE MANUAL
+# =========================================================
 
 @app.get("/api/scan")
 async def scan():
@@ -657,38 +892,67 @@ async def scan():
         }
 
     except Exception as error:
-        raise HTTPException(503, str(error)[:250])
+        raise HTTPException(
+            503,
+            str(error)[:250]
+        )
 
+
+# =========================================================
+# INICIAR MONITORAMENTO
+# =========================================================
 
 @app.post("/api/start")
 async def start():
     global running, monitor_task
 
     if db is None:
-        raise HTTPException(503, "Banco de simulação indisponível.")
+        raise HTTPException(
+            503,
+            "Banco de simulação indisponível."
+        )
 
-    wallet = db.execute(
-        "SELECT * FROM wallet WHERE id=1"
-    ).fetchone()
+    try:
+        wallet = db.execute(
+            "SELECT * FROM wallet WHERE id=1"
+        ).fetchone()
+
+    except Exception as error:
+        raise HTTPException(
+            503,
+            "Erro ao consultar carteira: " + str(error)[:180]
+        )
 
     if not wallet:
         raise HTTPException(
             503,
-            "Carteira não inicializada. Verifique USD_BRL_RATE ou a conexão de câmbio."
+            "Carteira não inicializada. Verifique a cotação USD/BRL."
         )
 
     if running:
-        return {"status": "already_running", "running": True}
+        return {
+            "status": "already_running",
+            "running": True
+        }
 
     running = True
-    monitor_task = asyncio.create_task(monitor_loop())
+    monitor_task = asyncio.create_task(
+        monitor_loop()
+    )
 
     return {
         "status": "started",
         "running": True,
-        "message": "Simulação automática iniciada. Sem ordens reais."
+        "message": (
+            "Simulação automática iniciada. "
+            "Sem ordens reais."
+        )
     }
 
+
+# =========================================================
+# PARAR MONITORAMENTO
+# =========================================================
 
 @app.post("/api/stop")
 async def stop():
@@ -703,16 +967,33 @@ async def stop():
     return {
         "status": "stopped",
         "running": False,
-        "message": "Monitoramento parado. Posições simuladas permanecem abertas."
+        "message": (
+            "Monitoramento parado. "
+            "Posições simuladas permanecem abertas."
+        )
     }
 
+
+# =========================================================
+# CARTEIRA E PATRIMÔNIO
+# =========================================================
 
 @app.get("/api/simulation")
 async def simulation():
     if db is None:
-        raise HTTPException(503, "Banco de simulação indisponível.")
+        raise HTTPException(
+            503,
+            "Banco de simulação indisponível."
+        )
 
-    wallet, positions = wallet_data()
+    try:
+        wallet, positions = wallet_data()
+
+    except Exception as error:
+        raise HTTPException(
+            503,
+            "Erro ao consultar Neon: " + str(error)[:180]
+        )
 
     if not wallet:
         raise HTTPException(
@@ -727,11 +1008,17 @@ async def simulation():
 
     for position in positions:
         try:
-            ticker = exchange.fetch_ticker(position["symbol"])
+            ticker = await asyncio.to_thread(
+                exchange.fetch_ticker,
+                position["symbol"]
+            )
+
             price = float(ticker["last"])
 
             if price <= 0:
-                raise ValueError("Preço inválido recebido da corretora.")
+                raise ValueError(
+                    "Preço inválido recebido da corretora."
+                )
 
             value = price * float(position["quantity"])
             exit_fee = value * FEE_PERCENT
@@ -759,9 +1046,18 @@ async def simulation():
                 "error": str(error)[:180]
             })
 
-    net_positions_value = gross_market_value - estimated_exit_fee
-    gross_equity = float(wallet["cash"]) + gross_market_value
-    net_equity = float(wallet["cash"]) + net_positions_value
+    net_positions_value = (
+        gross_market_value - estimated_exit_fee
+    )
+
+    gross_equity = (
+        float(wallet["cash"]) + gross_market_value
+    )
+
+    net_equity = (
+        float(wallet["cash"]) + net_positions_value
+    )
+
     pnl = net_equity - float(wallet["initial_usd"])
 
     return {
@@ -780,17 +1076,26 @@ async def simulation():
             pnl / wallet["initial_usd"] * 100
             if wallet["initial_usd"] else 0
         ),
-        "valuation_complete": len(valuation_errors) == 0,
+        "valuation_complete": (
+            len(valuation_errors) == 0
+        ),
         "valuation_errors": valuation_errors,
         "open_positions": open_positions,
         "time": now()
     }
 
 
+# =========================================================
+# HISTÓRICO
+# =========================================================
+
 @app.get("/api/history")
 async def history():
     if db is None:
-        raise HTTPException(503, "Banco de simulação indisponível.")
+        raise HTTPException(
+            503,
+            "Banco de simulação indisponível."
+        )
 
     rows = db.execute(
         "SELECT * FROM trades ORDER BY id DESC LIMIT 100"
@@ -802,20 +1107,38 @@ async def history():
     }
 
 
+# =========================================================
+# BACKUP
+# =========================================================
+
 @app.get("/api/backup")
 async def backup():
-    """Exporta os dados virtuais para cópia."""
     if db is None:
-        raise HTTPException(503, "Banco de simulação indisponível.")
+        raise HTTPException(
+            503,
+            "Banco de simulação indisponível."
+        )
 
-    wallet = db.execute("SELECT * FROM wallet").fetchall()
-    positions = db.execute("SELECT * FROM positions").fetchall()
-    trades = db.execute("SELECT * FROM trades ORDER BY id").fetchall()
-    cooldowns = db.execute("SELECT * FROM cooldowns").fetchall()
+    wallet = db.execute(
+        "SELECT * FROM wallet"
+    ).fetchall()
+
+    positions = db.execute(
+        "SELECT * FROM positions"
+    ).fetchall()
+
+    trades = db.execute(
+        "SELECT * FROM trades ORDER BY id"
+    ).fetchall()
+
+    cooldowns = db.execute(
+        "SELECT * FROM cooldowns"
+    ).fetchall()
 
     return JSONResponse({
         "app": "AutoTrader IA",
         "version": APP_VERSION,
+        "database": "PostgreSQL Neon",
         "exported_at": now(),
         "wallet": [dict(row) for row in wallet],
         "positions": [dict(row) for row in positions],
@@ -824,10 +1147,17 @@ async def backup():
     })
 
 
+# =========================================================
+# REINICIAR SIMULAÇÃO
+# =========================================================
+
 @app.post("/api/reset-simulation")
 async def reset_simulation():
     if db is None:
-        raise HTTPException(503, "Banco de simulação indisponível.")
+        raise HTTPException(
+            503,
+            "Banco de simulação indisponível."
+        )
 
     if running:
         raise HTTPException(
@@ -843,10 +1173,12 @@ async def reset_simulation():
 
     try:
         initialize_wallet()
+
     except Exception as error:
         raise HTTPException(
             503,
-            "Não foi possível reinicializar a carteira: " + str(error)[:180]
+            "Não foi possível reinicializar a carteira: "
+            + str(error)[:180]
         )
 
     return {
@@ -855,13 +1187,25 @@ async def reset_simulation():
     }
 
 
+# =========================================================
+# CONSULTA DE CONTA KRAKEN — SOMENTE LEITURA
+# =========================================================
+
 @app.get("/api/account")
-async def account(x_app_token: str = Header(default="")):
+async def account(
+    x_app_token: str = Header(default="")
+):
     if not ACCESS_TOKEN or x_app_token != ACCESS_TOKEN:
-        raise HTTPException(401, "Token inválido.")
+        raise HTTPException(
+            401,
+            "Token inválido."
+        )
 
     if not API_KEY or not API_SECRET:
-        raise HTTPException(503, "Chaves Kraken não configuradas.")
+        raise HTTPException(
+            503,
+            "Chaves Kraken não configuradas."
+        )
 
     try:
         private_exchange = ccxt.kraken({
@@ -871,8 +1215,13 @@ async def account(x_app_token: str = Header(default="")):
             "timeout": 20000
         })
 
-        balance = private_exchange.fetch_balance()
-        assets = ["USD", "BTC", "ETH", "ADA", "SOL"]
+        balance = await asyncio.to_thread(
+            private_exchange.fetch_balance
+        )
+
+        assets = [
+            "USD", "BTC", "ETH", "ADA", "SOL"
+        ]
 
         return {
             "status": "success",
@@ -883,8 +1232,15 @@ async def account(x_app_token: str = Header(default="")):
         }
 
     except Exception as error:
-        raise HTTPException(502, str(error)[:250])
+        raise HTTPException(
+            502,
+            str(error)[:250]
+        )
 
+
+# =========================================================
+# ORDENS REAIS — BLOQUEADAS
+# =========================================================
 
 @app.post("/api/order")
 async def order():
@@ -905,76 +1261,139 @@ HTML_PAGE = """
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#101827">
-<title>AutoTrader IA v4.3.1</title>
+<title>AutoTrader IA v4.4.0</title>
+
 <style>
 body {
-    background:#0b1220;color:#f1f5f9;
-    font-family:Arial;margin:0;padding:16px
+    background:#0b1220;
+    color:#f1f5f9;
+    font-family:Arial;
+    margin:0;
+    padding:16px
 }
+
 .card {
-    background:#151f31;border:1px solid #29374d;
-    border-radius:14px;padding:16px;margin:12px 0
+    background:#151f31;
+    border:1px solid #29374d;
+    border-radius:14px;
+    padding:16px;
+    margin:12px 0
 }
+
 button {
-    border:0;border-radius:9px;padding:13px;
-    margin:4px;background:#2563eb;color:white;
+    border:0;
+    border-radius:9px;
+    padding:13px;
+    margin:4px;
+    background:#2563eb;
+    color:white;
     font-weight:bold
 }
-.stop {background:#dc2626}
-h1 {font-size:24px}
-small {color:#94a3b8}
-.good {color:#22c55e}
-.bad {color:#f87171}
-.warning {color:#facc15}
-.asset {font-weight:bold;font-size:18px}
+
+.stop {
+    background:#dc2626
+}
+
+h1 {
+    font-size:24px
+}
+
+small {
+    color:#94a3b8
+}
+
+.good {
+    color:#22c55e
+}
+
+.bad {
+    color:#f87171
+}
+
+.warning {
+    color:#facc15
+}
+
+.asset {
+    font-weight:bold;
+    font-size:18px
+}
 </style>
 </head>
+
 <body>
 
 <h1>🤖 AutoTrader IA</h1>
-<small>Kraken Spot • USD • Versão 4.3.1 • Simulação</small>
+
+<small>
+Kraken Spot • USD • Versão 4.4.0 • Simulação • Neon PostgreSQL
+</small>
 
 <div class="card">
     <h3>Monitoramento</h3>
+
     <p id="status">Carregando...</p>
-    <button onclick="control('start')">INICIAR SIMULAÇÃO</button>
-    <button class="stop" onclick="control('stop')">PARAR</button>
-    <button onclick="scan()">ANALISAR AGORA</button>
+
+    <button onclick="control('start')">
+        INICIAR SIMULAÇÃO
+    </button>
+
+    <button class="stop" onclick="control('stop')">
+        PARAR
+    </button>
+
+    <button onclick="scan()">
+        ANALISAR AGORA
+    </button>
 </div>
 
 <div class="card">
     <h3>Carteira virtual</h3>
+
     <div id="wallet">Carregando...</div>
-    <button onclick="loadWallet()">ATUALIZAR SALDO</button>
+
+    <button onclick="loadWallet()">
+        ATUALIZAR SALDO
+    </button>
 </div>
 
 <div class="card">
     <h3>Mercado</h3>
-    <div id="results">Aguardando análise...</div>
+
+    <div id="results">
+        Aguardando análise...
+    </div>
 </div>
 
 <div class="card">
     <h3>Histórico de operações</h3>
+
     <div id="history">Carregando...</div>
-    <button onclick="loadHistory()">ATUALIZAR HISTÓRICO</button>
+
+    <button onclick="loadHistory()">
+        ATUALIZAR HISTÓRICO
+    </button>
 </div>
 
 <div class="card">
     <h3>Proteção de capital</h3>
+
     <small>
-    Capital inicial: R$100<br>
-    Ativos: BTC, ETH, ADA e SOL<br>
-    Reserva mínima: 10% do capital inicial<br>
-    Limite por ativo: 22,5% incluindo taxa de compra<br>
-    Stop-loss: 2%<br>
-    Take-profit: 4%<br>
-    Taxa simulada: 0,26% por operação<br>
-    Bloqueio após stop-loss: 45 minutos<br>
-    Ordens reais: DESATIVADAS
+        Capital inicial: R$100<br>
+        Ativos: BTC, ETH, ADA e SOL<br>
+        Reserva mínima: 10% do capital inicial<br>
+        Limite por ativo: 22,5% incluindo taxa de compra<br>
+        Stop-loss: 2%<br>
+        Take-profit: 4%<br>
+        Taxa simulada: 0,26% por operação<br>
+        Bloqueio após stop-loss: 45 minutos<br>
+        Banco: PostgreSQL Neon<br>
+        Ordens reais: DESATIVADAS
     </small>
 </div>
 
 <script>
+
 async function api(path, method="GET") {
     const response = await fetch(path, {method});
     const data = await response.json();
@@ -986,9 +1405,13 @@ async function api(path, method="GET") {
     return data;
 }
 
+
 async function control(action) {
     try {
-        const data = await api("/api/" + action, "POST");
+        const data = await api(
+            "/api/" + action,
+            "POST"
+        );
 
         document.getElementById("status").textContent =
             data.message || data.status;
@@ -1000,27 +1423,34 @@ async function control(action) {
     }
 }
 
+
 async function loadStatus() {
     try {
         const data = await api("/api/status");
 
         document.getElementById("status").innerHTML =
             "Conexão: <span class='good'>ONLINE</span><br>" +
-            "Monitoramento: " + (data.running ? "ATIVO" : "PARADO") +
+            "Monitoramento: " +
+            (data.running ? "ATIVO" : "PARADO") +
             "<br>Versão: " + data.version +
+            "<br>Banco: PostgreSQL Neon" +
             "<br>Ordens reais: BLOQUEADAS";
 
     } catch(e) {
-        document.getElementById("status").textContent = e.message;
+        document.getElementById("status").textContent =
+            e.message;
     }
 }
 
+
 async function scan() {
     const box = document.getElementById("results");
+
     box.textContent = "Analisando os mercados...";
 
     try {
         const data = await api("/api/scan");
+
         box.innerHTML = "";
 
         data.results.forEach(item => {
@@ -1032,26 +1462,45 @@ async function scan() {
             title.textContent = item.symbol;
 
             const price = document.createElement("p");
+
             price.textContent = item.price !== undefined
-                ? "Preço: " + Number(item.price).toFixed(6) + " USD"
+                ? "Preço: " +
+                  Number(item.price).toFixed(6) +
+                  " USD"
                 : "Preço indisponível";
 
             const signal = document.createElement("p");
+
             signal.textContent = "Sinal: " + item.signal;
-            signal.className = item.signal === "COMPRA"
-                ? "good"
-                : item.signal === "VENDA" ? "bad" : "warning";
+
+            signal.className =
+                item.signal === "COMPRA"
+                    ? "good"
+                    : item.signal === "VENDA"
+                    ? "bad"
+                    : "warning";
 
             const reason = document.createElement("small");
+
             reason.textContent = item.reason;
 
             const simulation = document.createElement("p");
+
             simulation.textContent = item.simulation
-                ? "Simulação: " + item.simulation.side +
-                  " — " + item.simulation.reason
+                ? "Simulação: " +
+                  item.simulation.side +
+                  " — " +
+                  item.simulation.reason
                 : "Nenhuma operação simulada nesta análise.";
 
-            div.append(title, price, signal, reason, simulation);
+            div.append(
+                title,
+                price,
+                signal,
+                reason,
+                simulation
+            );
+
             box.appendChild(div);
         });
 
@@ -1063,17 +1512,21 @@ async function scan() {
     }
 }
 
+
 async function loadWallet() {
     try {
         const w = await api("/api/simulation");
-        const resultClass = w.profit_loss_usd >= 0 ? "good" : "bad";
+
+        const resultClass =
+            w.profit_loss_usd >= 0 ? "good" : "bad";
 
         document.getElementById("wallet").innerHTML =
             "Capital inicial: R$ " +
             Number(w.initial_capital_brl).toFixed(2) +
 
             "<br>Conversão inicial: " +
-            Number(w.usd_brl_rate_at_start).toFixed(4) + " BRL/USD" +
+            Number(w.usd_brl_rate_at_start).toFixed(4) +
+            " BRL/USD" +
 
             "<br>Saldo livre: US$ " +
             Number(w.cash_usd).toFixed(4) +
@@ -1090,27 +1543,39 @@ async function loadWallet() {
             "<br>Patrimônio líquido estimado: US$ " +
             Number(w.equity_usd).toFixed(4) +
 
-            "<br>Resultado estimado: <span class='" + resultClass + "'>US$ " +
-            Number(w.profit_loss_usd).toFixed(4) + " (" +
-            Number(w.profit_loss_percent).toFixed(2) + "%)</span>" +
+            "<br>Resultado estimado: <span class='" +
+            resultClass + "'>US$ " +
+            Number(w.profit_loss_usd).toFixed(4) +
+            " (" +
+            Number(w.profit_loss_percent).toFixed(2) +
+            "%)</span>" +
 
-            (w.valuation_complete ? "" :
-            "<br><span class='warning'>Atenção: cotação indisponível para uma ou mais posições.</span>");
+            (w.valuation_complete
+                ? ""
+                : "<br><span class='warning'>" +
+                  "Atenção: cotação indisponível para " +
+                  "uma ou mais posições. Resultado incompleto." +
+                  "</span>");
 
     } catch(e) {
-        document.getElementById("wallet").textContent = e.message;
+        document.getElementById("wallet").textContent =
+            e.message;
     }
 }
+
 
 async function loadHistory() {
     try {
         const data = await api("/api/history");
+
         const box = document.getElementById("history");
 
         box.innerHTML = "";
 
         if (!data.trades.length) {
-            box.textContent = "Nenhuma operação registrada.";
+            box.textContent =
+                "Nenhuma operação registrada.";
+
             return;
         }
 
@@ -1118,20 +1583,26 @@ async function loadHistory() {
             const p = document.createElement("p");
 
             p.textContent =
-                t.asset + " | " + t.side +
-                " | US$ " + Number(t.price).toFixed(6) +
-                " | " + t.reason +
+                t.asset + " | " +
+                t.side +
+                " | US$ " +
+                Number(t.price).toFixed(6) +
+                " | " +
+                t.reason +
                 (t.side === "VENDA"
-                    ? " | Resultado: US$ " + Number(t.pnl).toFixed(4)
+                    ? " | Resultado: US$ " +
+                      Number(t.pnl).toFixed(4)
                     : "");
 
             box.appendChild(p);
         });
 
     } catch(e) {
-        document.getElementById("history").textContent = e.message;
+        document.getElementById("history").textContent =
+            e.message;
     }
 }
+
 
 loadStatus();
 loadWallet();
@@ -1139,6 +1610,7 @@ loadHistory();
 
 setInterval(loadStatus, 15000);
 setInterval(loadWallet, 30000);
+
 </script>
 
 </body>
