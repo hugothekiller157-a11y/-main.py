@@ -13,14 +13,16 @@ from psycopg_pool import ConnectionPool
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.encoders import jsonable_encoder
+
 
 # =========================================================
-# AUTOTRADER IA v4.4.2
-# KRAKEN SPOT — USD — SIMULAÇÃO
+# AUTOTRADER IA v4.4.3
+# KRAKEN SPOT | USD | SIMULAÇÃO
 # =========================================================
 
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "4.4.2"
+APP_VERSION = "4.4.3"
 
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
@@ -34,339 +36,358 @@ ALLOCATION_PER_ASSET = 0.225
 
 STOP_LOSS_PERCENT = 0.02
 TAKE_PROFIT_PERCENT = 0.04
-
 COOLDOWN_MINUTES = 45
+
 SCAN_INTERVAL_SECONDS = 60
 
+# Segurança: operações reais continuam desativadas.
 ORDERS_ENABLED = False
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(APP_NAME)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 APP_TOKEN = os.getenv("APP_TOKEN", "")
 
-exchange = ccxt.kraken({
-    "enableRateLimit": True,
-    "timeout": 20000
-})
+KRAKEN_API_KEY = os.getenv("KRAKEN_API_KEY", "")
+KRAKEN_API_SECRET = os.getenv("KRAKEN_API_SECRET", "")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s:%(name)s:%(message)s"
+)
+
+logger = logging.getLogger(APP_NAME)
 
 pool = None
 monitor_task = None
-running = False
-
-scan_lock = asyncio.Lock()
+monitor_running = False
 last_scan = None
-last_scan_results = []
+last_scan_result = []
+
+
+exchange = ccxt.kraken({
+    "enableRateLimit": True,
+    "timeout": 20000,
+})
+
+
+# =========================================================
+# CONVERSÃO DE VALORES
+# =========================================================
+
+def as_float(value, default=0.0):
+    """
+    Converte Decimal, int ou string para float.
+    Evita erros de operações Decimal + float.
+    """
+    if value is None:
+        return default
+
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def iso_now():
+    return utc_now().isoformat()
+
+
+def normalize_wallet(row):
+    if not row:
+        return None
+
+    row = dict(row)
+
+    numeric_fields = [
+        "initial_capital_brl",
+        "usd_brl_rate_at_start",
+        "initial_capital_usd",
+        "cash_usd",
+        "cash",
+        "initial_usd",
+        "initial_brl",
+        "fx",
+    ]
+
+    for field in numeric_fields:
+        if row.get(field) is not None:
+            row[field] = as_float(row[field])
+
+    return row
+
+
+def normalize_position(row):
+    row = dict(row)
+
+    for field in ["quantity", "entry_price", "cost_usd"]:
+        if row.get(field) is not None:
+            row[field] = as_float(row[field])
+
+    return row
 
 
 # =========================================================
 # BANCO DE DADOS
 # =========================================================
 
-class QueryResult:
-
-    def __init__(self, rows=None, rowcount=0):
-        self.rows = rows or []
-        self.rowcount = rowcount
-
-    def fetchone(self):
-        return self.rows[0] if self.rows else None
-
-    def fetchall(self):
-        return self.rows
-
-
-def db_execute(query, params=(), fetch="none"):
-
+def get_connection():
     if pool is None:
-        raise RuntimeError("Banco não inicializado.")
-
-    query = query.replace("?", "%s")
-
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-
-            cur.execute(query, params)
-
-            if fetch == "all":
-                rows = cur.fetchall()
-
-            elif fetch == "one":
-                row = cur.fetchone()
-                rows = [row] if row else []
-
-            else:
-                rows = []
-
-            return QueryResult(rows, cur.rowcount)
-
-
-def db_transaction():
-
-    if pool is None:
-        raise RuntimeError("Banco não inicializado.")
+        raise RuntimeError("Banco de dados não inicializado.")
 
     return pool.connection()
 
 
-# =========================================================
-# COTAÇÃO USD / BRL
-# =========================================================
+def db_execute(query, params=None, fetch=None):
+    """
+    Executa SQL com commit automático.
+    fetch pode ser: one, all ou None.
+    """
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(query, params or ())
 
-def valid_positive_rate(value):
+            if fetch == "one":
+                return cur.fetchone()
 
-    rate = float(value)
+            if fetch == "all":
+                return cur.fetchall()
 
-    if not 0 < rate < 100000:
-        raise ValueError("Cotação USD/BRL inválida.")
-
-    return rate
+            return cur.rowcount
 
 
-def get_usd_brl():
-
-    configured = os.getenv("USD_BRL_RATE", "").strip()
-
-    if configured:
-
-        try:
-            return valid_positive_rate(
-                configured.replace(",", ".")
-            )
-
-        except (TypeError, ValueError):
-
-            log.warning(
-                "USD_BRL_RATE inválida. Consultando fontes externas."
-            )
-
-    sources = [
-        "https://open.er-api.com/v6/latest/USD",
-        "https://api.frankfurter.app/latest?from=USD&to=BRL"
-    ]
-
-    errors = []
-
-    for url in sources:
-
-        try:
-
-            request = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": f"{APP_NAME}/{APP_VERSION}"
-                }
-            )
-
-            with urllib.request.urlopen(
-                request,
-                timeout=12
-            ) as response:
-
-                payload = json.loads(
-                    response.read().decode("utf-8")
-                )
-
-            rate = valid_positive_rate(
-                payload["rates"]["BRL"]
-            )
-
-            log.info(
-                "Cotação USD/BRL obtida: %.4f",
-                rate
-            )
-
-            return rate
-
-        except Exception as exc:
-
-            errors.append(str(exc))
-
-            log.warning(
-                "Falha na fonte de cotação: %s",
-                exc
-            )
-
-    raise RuntimeError(
-        "Não foi possível obter USD/BRL: "
-        + " | ".join(errors)
+def wallet_row():
+    row = db_execute(
+        "SELECT * FROM wallet WHERE id = 1",
+        fetch="one"
     )
 
+    return normalize_wallet(row)
 
-# =========================================================
-# INICIALIZAÇÃO DO POSTGRESQL
-# =========================================================
+
+def get_positions():
+    rows = db_execute(
+        "SELECT * FROM positions ORDER BY opened_at",
+        fetch="all"
+    )
+
+    return [normalize_position(row) for row in rows]
+
 
 def initialize_database():
-
     global pool
 
     if not DATABASE_URL:
-
-        raise RuntimeError(
-            "Configure DATABASE_URL no Render."
-        )
+        raise RuntimeError("DATABASE_URL não configurada no ambiente.")
 
     pool = ConnectionPool(
         conninfo=DATABASE_URL,
         min_size=1,
         max_size=5,
-        timeout=25,
+        kwargs={"row_factory": dict_row},
         open=True,
-        kwargs={
-            "connect_timeout": 20,
-            "application_name": "AutoTraderIA",
-            "row_factory": dict_row
-        }
     )
 
-    with pool.connection() as conn:
+    # Cria as tabelas somente quando não existem.
+    # Não apaga nem reinicializa dados existentes.
 
-        with conn.cursor() as cur:
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS wallet (
+            id INTEGER PRIMARY KEY,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            initial_capital_brl NUMERIC NOT NULL,
+            usd_brl_rate_at_start NUMERIC NOT NULL,
+            initial_capital_usd NUMERIC NOT NULL,
+            cash_usd NUMERIC NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """)
 
-            cur.execute("SELECT 1 AS connected")
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS positions (
+            id BIGSERIAL PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            quantity NUMERIC NOT NULL,
+            entry_price NUMERIC NOT NULL,
+            cost_usd NUMERIC NOT NULL,
+            opened_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """)
 
-            if cur.fetchone()["connected"] != 1:
-                raise RuntimeError("Falha no PostgreSQL.")
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id BIGSERIAL PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            quantity NUMERIC NOT NULL,
+            price NUMERIC NOT NULL,
+            gross_usd NUMERIC NOT NULL,
+            fee_usd NUMERIC NOT NULL,
+            net_usd NUMERIC NOT NULL,
+            reason TEXT,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """)
 
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS wallet (
-                    id INTEGER PRIMARY KEY,
-                    currency TEXT NOT NULL DEFAULT 'USD',
-                    initial_capital_brl DOUBLE PRECISION NOT NULL,
-                    usd_brl_rate_at_start DOUBLE PRECISION NOT NULL,
-                    initial_capital_usd DOUBLE PRECISION NOT NULL,
-                    cash_usd DOUBLE PRECISION NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            symbol TEXT PRIMARY KEY,
+            until_at TIMESTAMPTZ NOT NULL
+        )
+    """)
 
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS positions (
-                    id BIGSERIAL PRIMARY KEY,
-                    symbol TEXT NOT NULL UNIQUE,
-                    quantity DOUBLE PRECISION NOT NULL,
-                    entry_price DOUBLE PRECISION NOT NULL,
-                    cost_usd DOUBLE PRECISION NOT NULL,
-                    opened_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
+    # Preserva a carteira que já existe.
+    existing = wallet_row()
 
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS trades (
-                    id BIGSERIAL PRIMARY KEY,
-                    symbol TEXT NOT NULL,
-                    side TEXT NOT NULL,
-                    quantity DOUBLE PRECISION NOT NULL,
-                    price DOUBLE PRECISION NOT NULL,
-                    gross_usd DOUBLE PRECISION NOT NULL,
-                    fee_usd DOUBLE PRECISION NOT NULL,
-                    net_usd DOUBLE PRECISION NOT NULL,
-                    reason TEXT,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
+    if not existing:
+        rate = get_usd_brl()
 
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS cooldowns (
-                    symbol TEXT PRIMARY KEY,
-                    until_at TIMESTAMPTZ NOT NULL
-                )
-            """)
+        initial_usd = INITIAL_CAPITAL_BRL / rate
 
-        conn.commit()
+        db_execute("""
+            INSERT INTO wallet (
+                id,
+                currency,
+                initial_capital_brl,
+                usd_brl_rate_at_start,
+                initial_capital_usd,
+                cash_usd
+            )
+            VALUES (1, 'USD', %s, %s, %s, %s)
+        """, (
+            INITIAL_CAPITAL_BRL,
+            rate,
+            initial_usd,
+            initial_usd
+        ))
 
-    existing = db_execute(
-        "SELECT * FROM wallet WHERE id=1",
-        fetch="one"
-    ).fetchone()
+        logger.info(
+            "Carteira inicial criada: R$ %.2f / USD %.4f",
+            INITIAL_CAPITAL_BRL,
+            initial_usd
+        )
+    else:
+        logger.info(
+            "Carteira existente preservada. Saldo USD: %.4f",
+            existing["cash_usd"]
+        )
 
-    if existing:
-
-        log.info("Carteira existente preservada no Neon.")
-
-        return
-
-    fx = get_usd_brl()
-
-    initial_usd = INITIAL_CAPITAL_BRL / fx
-
-    with pool.connection() as conn:
-
-        with conn.cursor() as cur:
-
-            cur.execute("""
-                INSERT INTO wallet (
-                    id,
-                    currency,
-                    initial_capital_brl,
-                    usd_brl_rate_at_start,
-                    initial_capital_usd,
-                    cash_usd
-                )
-                VALUES (1, 'USD', %s, %s, %s, %s)
-                ON CONFLICT (id) DO NOTHING
-            """, (
-                INITIAL_CAPITAL_BRL,
-                fx,
-                initial_usd,
-                initial_usd
-            ))
-
-        conn.commit()
-
-    log.info(
-        "Carteira inicial criada: R$ %.2f / USD %.4f",
-        INITIAL_CAPITAL_BRL,
-        initial_usd
-    )
+    logger.info("Banco Neon conectado e validado.")
 
 
 # =========================================================
-# CARTEIRA
+# COTAÇÃO DO DÓLAR
 # =========================================================
 
-def wallet_row():
+def get_usd_brl():
+    configured = os.getenv("USD_BRL_RATE", "").strip()
 
-    row = db_execute(
-        "SELECT * FROM wallet WHERE id=1",
-        fetch="one"
-    ).fetchone()
+    if configured:
+        try:
+            rate = float(configured)
 
-    if not row:
+            if rate > 0:
+                return rate
 
-        raise HTTPException(
-            status_code=503,
-            detail="Carteira não inicializada."
-        )
+            logger.warning("USD_BRL_RATE inválida.")
+        except ValueError:
+            logger.warning("USD_BRL_RATE inválida.")
 
-    return row
+    urls = [
+        "https://open.er-api.com/v6/latest/USD",
+        "https://api.frankfurter.app/latest?from=USD&to=BRL",
+    ]
 
+    for url in urls:
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "AutoTraderIA/4.4.3"}
+            )
 
-def get_positions():
+            with urllib.request.urlopen(request, timeout=10) as response:
+                data = json.loads(response.read().decode("utf-8"))
 
-    return db_execute(
-        "SELECT * FROM positions ORDER BY symbol",
-        fetch="all"
-    ).fetchall()
+            if "rates" in data:
+                rate = float(data["rates"]["BRL"])
+            else:
+                rate = float(data["rates"]["BRL"])
 
+            if rate > 0:
+                logger.info("Cotação USD/BRL obtida: %.4f", rate)
+                return rate
 
-def require_token(token):
+        except Exception as exc:
+            logger.warning("Falha ao consultar cotação: %s", exc)
 
-    if APP_TOKEN and token != APP_TOKEN:
-
-        raise HTTPException(
-            status_code=401,
-            detail="Token inválido."
-        )
+    raise RuntimeError(
+        "Não foi possível obter USD/BRL. Configure USD_BRL_RATE no Render."
+    )
 
 
 # =========================================================
 # INDICADORES
 # =========================================================
 
-def get_ohlcv(symbol):
+def calculate_ema(values, period):
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+
+    ema = sum(values[:period]) / period
+
+    for price in values[period:]:
+        ema = (price * multiplier) + (ema * (1 - multiplier))
+
+    return ema
+
+
+def calculate_rsi(values, period=14):
+    if len(values) <= period:
+        return None
+
+    gains = []
+    losses = []
+
+    for index in range(1, len(values)):
+        change = values[index] - values[index - 1]
+
+        gains.append(max(change, 0))
+        losses.append(abs(min(change, 0)))
+
+    average_gain = sum(gains[:period]) / period
+    average_loss = sum(losses[:period]) / period
+
+    for index in range(period, len(gains)):
+        average_gain = (
+            (average_gain * (period - 1)) + gains[index]
+        ) / period
+
+        average_loss = (
+            (average_loss * (period - 1)) + losses[index]
+        ) / period
+
+    if average_loss == 0:
+        return 100.0
+
+    relative_strength = average_gain / average_loss
+
+    return 100 - (100 / (1 + relative_strength))
+
+
+# =========================================================
+# MERCADO KRAKEN
+# =========================================================
+
+def get_symbol(asset):
+    return f"{asset}/{QUOTE}"
+
+
+def fetch_market_data(asset):
+    symbol = get_symbol(asset)
 
     candles = exchange.fetch_ohlcv(
         symbol,
@@ -374,139 +395,126 @@ def get_ohlcv(symbol):
         limit=230
     )
 
-    if len(candles) < 205:
+    # Ignora a vela ainda em formação.
+    if len(candles) > 1:
+        candles = candles[:-1]
 
-        raise RuntimeError(
-            "Histórico insuficiente para EMA200."
-        )
+    if len(candles) < 201:
+        raise RuntimeError("Histórico insuficiente para indicadores.")
 
-    # Ignora a vela ainda incompleta.
-    return candles[:-1]
-
-
-def ema(values, period):
-
-    if len(values) < period:
-        return None
-
-    alpha = 2 / (period + 1)
-
-    result = sum(values[:period]) / period
-
-    for value in values[period:]:
-
-        result = (
-            value * alpha
-            + result * (1 - alpha)
-        )
-
-    return result
-
-
-def rsi(values, period=14):
-
-    if len(values) <= period:
-        return None
-
-    changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
-    ]
-
-    recent = changes[-period:]
-
-    avg_gain = sum(
-        max(x, 0) for x in recent
-    ) / period
-
-    avg_loss = sum(
-        abs(min(x, 0)) for x in recent
-    ) / period
-
-    if avg_loss == 0:
-        return 100.0
-
-    rs = avg_gain / avg_loss
-
-    return 100 - (100 / (1 + rs))
-
-
-# =========================================================
-# ANÁLISE DOS MERCADOS
-# =========================================================
-
-def analyze_market(asset):
-
-    symbol = f"{asset}/{QUOTE}"
-
-    candles = get_ohlcv(symbol)
-
-    closes = [
-        float(candle[4])
-        for candle in candles
-    ]
-
-    price = closes[-1]
-
-    e9 = ema(closes, 9)
-    e21 = ema(closes, 21)
-    e200 = ema(closes, 200)
-
-    rsi14 = rsi(closes, 14)
-
-    signal = "NEUTRO"
-    reason = "Sem confirmação suficiente."
-
-    if (
-        e9 is not None
-        and e21 is not None
-        and e200 is not None
-        and rsi14 is not None
-    ):
-
-        if (
-            e9 > e21
-            and price > e200
-            and 50 <= rsi14 <= 68
-        ):
-
-            signal = "COMPRA"
-
-            reason = (
-                "EMA9 acima da EMA21, preço acima "
-                "da EMA200 e RSI favorável."
-            )
-
-        elif (
-            e9 < e21
-            or price < e200
-            or rsi14 >= 72
-        ):
-
-            signal = "VENDA"
-
-            reason = (
-                "Perda de força ou condição de saída."
-            )
+    closes = [float(candle[4]) for candle in candles]
 
     return {
         "symbol": symbol,
-        "signal": signal,
+        "price": closes[-1],
+        "ema9": calculate_ema(closes, 9),
+        "ema21": calculate_ema(closes, 21),
+        "ema200": calculate_ema(closes, 200),
+        "rsi": calculate_rsi(closes, 14),
+    }
+
+
+def analyze_market(asset):
+    data = fetch_market_data(asset)
+
+    price = data["price"]
+    ema9 = data["ema9"]
+    ema21 = data["ema21"]
+    ema200 = data["ema200"]
+    rsi = data["rsi"]
+
+    signal = "NEUTRO"
+
+    if (
+        ema9 is not None
+        and ema21 is not None
+        and ema200 is not None
+        and rsi is not None
+    ):
+        if (
+            ema9 > ema21
+            and price > ema200
+            and 40 <= rsi <= 68
+        ):
+            signal = "COMPRA"
+
+        elif (
+            ema9 < ema21
+            or price < ema200
+            or rsi >= 75
+        ):
+            signal = "VENDA"
+
+    return {
+        "asset": asset,
+        "symbol": data["symbol"],
         "price": price,
-        "ema9": e9,
-        "ema21": e21,
-        "ema200": e200,
-        "rsi14": rsi14,
-        "reason": reason
+        "ema9": ema9,
+        "ema21": ema21,
+        "ema200": ema200,
+        "rsi": rsi,
+        "signal": signal,
+        "time": iso_now(),
     }
 
 
 # =========================================================
-# REGISTRO DE OPERAÇÕES
+# CONTROLE DE CARTEIRA E POSIÇÕES
 # =========================================================
 
-def log_trade(
-    conn,
+def get_position(asset):
+    return db_execute(
+        """
+        SELECT * FROM positions
+        WHERE symbol = %s
+        ORDER BY opened_at
+        LIMIT 1
+        """,
+        (get_symbol(asset),),
+        fetch="one"
+    )
+
+
+def get_cooldown(symbol):
+    row = db_execute(
+        """
+        SELECT until_at FROM cooldowns
+        WHERE symbol = %s
+        """,
+        (symbol,),
+        fetch="one"
+    )
+
+    if not row:
+        return False
+
+    until_at = row["until_at"]
+
+    if until_at.tzinfo is None:
+        until_at = until_at.replace(tzinfo=timezone.utc)
+
+    return utc_now() < until_at
+
+
+def set_cooldown(symbol):
+    until_at = utc_now() + timedelta(minutes=COOLDOWN_MINUTES)
+
+    db_execute("""
+        INSERT INTO cooldowns (symbol, until_at)
+        VALUES (%s, %s)
+        ON CONFLICT (symbol)
+        DO UPDATE SET until_at = EXCLUDED.until_at
+    """, (symbol, until_at))
+
+
+def clear_cooldown(symbol):
+    db_execute(
+        "DELETE FROM cooldowns WHERE symbol = %s",
+        (symbol,)
+    )
+
+
+def record_trade(
     symbol,
     side,
     quantity,
@@ -516,320 +524,325 @@ def log_trade(
     net,
     reason
 ):
-
-    with conn.cursor() as cur:
-
-        cur.execute("""
-            INSERT INTO trades (
-                symbol,
-                side,
-                quantity,
-                price,
-                gross_usd,
-                fee_usd,
-                net_usd,
-                reason
-            )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-        """, (
+    db_execute("""
+        INSERT INTO trades (
             symbol,
             side,
             quantity,
             price,
-            gross,
-            fee,
-            net,
+            gross_usd,
+            fee_usd,
+            net_usd,
             reason
-        ))
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (
+        symbol,
+        side,
+        quantity,
+        price,
+        gross,
+        fee,
+        net,
+        reason
+    ))
 
 
 # =========================================================
-# MOTOR DE SIMULAÇÃO
+# COMPRA SIMULADA
+# =========================================================
+
+def simulate_buy(asset, price):
+    wallet = wallet_row()
+
+    if not wallet:
+        raise RuntimeError("Carteira não inicializada.")
+
+    symbol = get_symbol(asset)
+
+    if get_position(asset):
+        return {"status": "ignored", "reason": "Posição já aberta."}
+
+    if get_cooldown(symbol):
+        return {"status": "ignored", "reason": "Ativo em período de espera."}
+
+    initial = as_float(wallet["initial_capital_usd"])
+    cash = as_float(wallet["cash_usd"])
+
+    reserve = initial * RESERVE_PERCENT
+    available = max(0.0, cash - reserve)
+
+    allocation_limit = initial * ALLOCATION_PER_ASSET
+
+    # Considera a taxa de compra dentro do limite.
+    purchase_budget = min(
+        available,
+        allocation_limit
+    )
+
+    if purchase_budget <= 0:
+        return {"status": "ignored", "reason": "Saldo disponível insuficiente."}
+
+    fee = purchase_budget * FEE_PERCENT
+    gross = purchase_budget - fee
+
+    if gross <= 0:
+        return {"status": "ignored", "reason": "Valor insuficiente após taxa."}
+
+    quantity = gross / price
+
+    db_execute("""
+        INSERT INTO positions (
+            symbol,
+            quantity,
+            entry_price,
+            cost_usd
+        )
+        VALUES (%s, %s, %s, %s)
+    """, (
+        symbol,
+        quantity,
+        price,
+        purchase_budget
+    ))
+
+    db_execute("""
+        UPDATE wallet
+        SET cash_usd = cash_usd - %s
+        WHERE id = 1
+    """, (purchase_budget,))
+
+    record_trade(
+        symbol,
+        "COMPRA",
+        quantity,
+        price,
+        gross,
+        fee,
+        purchase_budget,
+        "Sinal de compra"
+    )
+
+    clear_cooldown(symbol)
+
+    logger.info(
+        "COMPRA SIMULADA %s | quantidade %.8f | preço %.4f",
+        symbol,
+        quantity,
+        price
+    )
+
+    return {
+        "status": "success",
+        "side": "COMPRA",
+        "symbol": symbol,
+        "quantity": quantity,
+        "price": price,
+        "gross_usd": gross,
+        "fee_usd": fee,
+        "total_usd": purchase_budget,
+    }
+
+
+# =========================================================
+# VENDA SIMULADA
+# =========================================================
+
+def simulate_sell(asset, price, reason):
+    symbol = get_symbol(asset)
+
+    position = get_position(asset)
+
+    if not position:
+        return {"status": "ignored", "reason": "Não existe posição aberta."}
+
+    position = normalize_position(position)
+
+    quantity = position["quantity"]
+
+    gross = quantity * price
+    fee = gross * FEE_PERCENT
+    net = gross - fee
+
+    db_execute("""
+        UPDATE wallet
+        SET cash_usd = cash_usd + %s
+        WHERE id = 1
+    """, (net,))
+
+    db_execute(
+        "DELETE FROM positions WHERE id = %s",
+        (position["id"],)
+    )
+
+    record_trade(
+        symbol,
+        "VENDA",
+        quantity,
+        price,
+        gross,
+        fee,
+        net,
+        reason
+    )
+
+    if reason == "STOP LOSS":
+        set_cooldown(symbol)
+
+    logger.info(
+        "VENDA SIMULADA %s | motivo: %s | líquido: %.4f USD",
+        symbol,
+        reason,
+        net
+    )
+
+    return {
+        "status": "success",
+        "side": "VENDA",
+        "symbol": symbol,
+        "quantity": quantity,
+        "price": price,
+        "gross_usd": gross,
+        "fee_usd": fee,
+        "net_usd": net,
+        "reason": reason,
+    }
+
+
+# =========================================================
+# PROCESSAMENTO DOS SINAIS
 # =========================================================
 
 def process_signal(result):
-
-    symbol = result["symbol"]
+    asset = result["asset"]
+    price = as_float(result["price"])
     signal = result["signal"]
-    price = result["price"]
 
-    wallet = wallet_row()
-    positions = get_positions()
+    position = get_position(asset)
 
-    position = next(
-        (
-            p for p in positions
-            if p["symbol"] == symbol
-        ),
-        None
-    )
+    if position:
+        position = normalize_position(position)
 
-    with db_transaction() as conn:
+        entry = position["entry_price"]
 
-        with conn.cursor() as cur:
+        change = (price - entry) / entry
 
-            if position:
+        if change <= -STOP_LOSS_PERCENT:
+            return simulate_sell(asset, price, "STOP LOSS")
 
-                change = (
-                    price - position["entry_price"]
-                ) / position["entry_price"]
+        if change >= TAKE_PROFIT_PERCENT:
+            return simulate_sell(asset, price, "TAKE PROFIT")
 
-                close_reason = None
+        if signal == "VENDA":
+            return simulate_sell(asset, price, "SINAL DE VENDA")
 
-                if change <= -STOP_LOSS_PERCENT:
+        return {
+            "status": "holding",
+            "symbol": get_symbol(asset),
+            "change_percent": change * 100,
+        }
 
-                    close_reason = "STOP_LOSS"
+    if signal == "COMPRA":
+        return simulate_buy(asset, price)
 
-                elif change >= TAKE_PROFIT_PERCENT:
-
-                    close_reason = "TAKE_PROFIT"
-
-                elif signal == "VENDA":
-
-                    close_reason = "SINAL_VENDA"
-
-                if close_reason:
-
-                    gross = position["quantity"] * price
-
-                    fee = gross * FEE_PERCENT
-
-                    net = gross - fee
-
-                    cur.execute("""
-                        UPDATE wallet
-                        SET cash_usd = cash_usd + %s
-                        WHERE id=1
-                    """, (net,))
-
-                    cur.execute("""
-                        DELETE FROM positions
-                        WHERE symbol=%s
-                    """, (symbol,))
-
-                    log_trade(
-                        conn,
-                        symbol,
-                        "SELL",
-                        position["quantity"],
-                        price,
-                        gross,
-                        fee,
-                        net,
-                        close_reason
-                    )
-
-                    if close_reason == "STOP_LOSS":
-
-                        cur.execute("""
-                            INSERT INTO cooldowns (
-                                symbol,
-                                until_at
-                            )
-                            VALUES (%s,%s)
-                            ON CONFLICT(symbol)
-                            DO UPDATE SET until_at=EXCLUDED.until_at
-                        """, (
-                            symbol,
-                            datetime.now(timezone.utc)
-                            + timedelta(minutes=COOLDOWN_MINUTES)
-                        ))
-
-            elif signal == "COMPRA":
-
-                cur.execute("""
-                    SELECT until_at
-                    FROM cooldowns
-                    WHERE symbol=%s
-                """, (symbol,))
-
-                cooldown = cur.fetchone()
-
-                if (
-                    cooldown
-                    and cooldown["until_at"]
-                    > datetime.now(timezone.utc)
-                ):
-
-                    conn.commit()
-                    return
-
-                cur.execute("""
-                    SELECT cash_usd
-                    FROM wallet
-                    WHERE id=1
-                """)
-
-                cash = cur.fetchone()["cash_usd"]
-
-                cap = (
-                    wallet["initial_capital_usd"]
-                    * ALLOCATION_PER_ASSET
-                )
-
-                reserve = (
-                    wallet["initial_capital_usd"]
-                    * RESERVE_PERCENT
-                )
-
-                available = cash - reserve
-
-                spend = min(cap, available)
-
-                if spend > 0:
-
-                    fee = spend * FEE_PERCENT
-
-                    quantity = (spend - fee) / price
-
-                    cur.execute("""
-                        INSERT INTO positions (
-                            symbol,
-                            quantity,
-                            entry_price,
-                            cost_usd
-                        )
-                        VALUES (%s,%s,%s,%s)
-                        ON CONFLICT(symbol) DO NOTHING
-                    """, (
-                        symbol,
-                        quantity,
-                        price,
-                        spend
-                    ))
-
-                    if cur.rowcount:
-
-                        cur.execute("""
-                            UPDATE wallet
-                            SET cash_usd = cash_usd - %s
-                            WHERE id=1
-                        """, (spend,))
-
-                        log_trade(
-                            conn,
-                            symbol,
-                            "BUY",
-                            quantity,
-                            price,
-                            spend,
-                            fee,
-                            quantity * price,
-                            "SINAL_COMPRA"
-                        )
-
-        conn.commit()
+    return {
+        "status": "waiting",
+        "symbol": get_symbol(asset),
+        "signal": signal,
+    }
 
 
 # =========================================================
-# MONITORAMENTO
+# VARREDURA
 # =========================================================
 
-async def scan_markets():
+def scan_markets():
+    global last_scan, last_scan_result
 
-    global last_scan
-    global last_scan_results
+    results = []
 
-    async with scan_lock:
+    for asset in ASSETS:
+        try:
+            analysis = analyze_market(asset)
+            operation = process_signal(analysis)
 
-        results = []
+            analysis["operation"] = operation
 
-        for asset in ASSETS:
+            results.append(analysis)
 
-            try:
+        except Exception as exc:
+            logger.exception("Erro ao analisar %s", asset)
 
-                result = await asyncio.to_thread(
-                    analyze_market,
-                    asset
-                )
+            results.append({
+                "asset": asset,
+                "symbol": get_symbol(asset),
+                "signal": "ERRO",
+                "error": str(exc),
+                "time": iso_now(),
+            })
 
-                results.append(result)
+    last_scan = iso_now()
+    last_scan_result = results
 
-                await asyncio.to_thread(
-                    process_signal,
-                    result
-                )
-
-            except Exception as exc:
-
-                log.exception(
-                    "Falha ao analisar %s",
-                    asset
-                )
-
-                results.append({
-                    "symbol": f"{asset}/USD",
-                    "signal": "ERROR",
-                    "reason": str(exc)
-                })
-
-        last_scan = datetime.now(
-            timezone.utc
-        ).isoformat()
-
-        last_scan_results = results
-
-        return results
+    return results
 
 
 async def monitor_loop():
+    global monitor_running
 
-    global running
+    logger.info("Monitor automático iniciado.")
 
-    while running:
-
+    while monitor_running:
         try:
-
-            await scan_markets()
-
+            await asyncio.to_thread(scan_markets)
         except Exception:
+            logger.exception("Erro na varredura automática.")
 
-            log.exception(
-                "Erro no monitoramento."
-            )
+        await asyncio.sleep(SCAN_INTERVAL_SECONDS)
 
-        await asyncio.sleep(
-            SCAN_INTERVAL_SECONDS
+    logger.info("Monitor automático encerrado.")
+
+
+# =========================================================
+# AUTENTICAÇÃO
+# =========================================================
+
+def require_token(token):
+    if not APP_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="APP_TOKEN não configurado no Render."
+        )
+
+    if token != APP_TOKEN:
+        raise HTTPException(
+            status_code=401,
+            detail="Token inválido."
         )
 
 
 # =========================================================
-# FASTAPI
+# LIFESPAN
 # =========================================================
 
 @asynccontextmanager
-async def lifespan(app):
-
-    global pool
-    global running
-    global monitor_task
-
+async def lifespan(app: FastAPI):
     try:
-
-        await asyncio.to_thread(
-            initialize_database
-        )
-
-        log.info(
-            "Banco Neon conectado e validado."
-        )
-
+        initialize_database()
     except Exception:
-
-        log.exception(
-            "Falha ao inicializar banco/carteira."
-        )
+        logger.exception("Falha ao inicializar banco de dados.")
+        raise
 
     yield
 
-    running = False
+    global monitor_running, monitor_task
+
+    monitor_running = False
 
     if monitor_task and not monitor_task.done():
-
         monitor_task.cancel()
 
     if pool:
-
         pool.close()
 
 
@@ -841,38 +854,250 @@ app = FastAPI(
 
 
 # =========================================================
-# PÁGINA PRINCIPAL
+# PAINEL WEB
+# =========================================================
+
+HTML_PAGE = """
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoTrader IA</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    padding: 18px;
+    background: #0b1220;
+    color: #e5e7eb;
+    font-family: Arial, sans-serif;
+}
+
+.container {
+    max-width: 950px;
+    margin: auto;
+}
+
+h1 { color: #38bdf8; }
+
+.card {
+    background: #172235;
+    border: 1px solid #26364d;
+    border-radius: 12px;
+    padding: 16px;
+    margin: 12px 0;
+}
+
+button {
+    border: 0;
+    border-radius: 8px;
+    padding: 12px 18px;
+    margin: 5px;
+    font-weight: bold;
+    cursor: pointer;
+}
+
+.start { background: #16a34a; color: white; }
+.stop { background: #dc2626; color: white; }
+.scan { background: #2563eb; color: white; }
+
+.value {
+    font-size: 24px;
+    font-weight: bold;
+    color: #38bdf8;
+}
+
+small { color: #94a3b8; }
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+td, th {
+    padding: 9px 5px;
+    border-bottom: 1px solid #334155;
+    text-align: left;
+}
+
+.good { color: #4ade80; }
+.bad { color: #f87171; }
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>AutoTrader IA</h1>
+<p>Kraken Spot | USD | Simulação</p>
+
+<div class="card">
+    <h3>Status do robô</h3>
+    <div id="status">Carregando...</div>
+
+    <button class="start" onclick="startBot()">INICIAR</button>
+    <button class="stop" onclick="stopBot()">PARAR</button>
+    <button class="scan" onclick="scan()">ANALISAR AGORA</button>
+</div>
+
+<div class="card">
+    <h3>Carteira simulada</h3>
+    <p>Saldo disponível: <span class="value" id="cash">--</span></p>
+    <p>Patrimônio líquido: <span class="value" id="equity">--</span></p>
+    <p>Resultado: <span id="profit">--</span></p>
+    <small id="valuation"></small>
+</div>
+
+<div class="card">
+    <h3>Mercados</h3>
+    <div id="markets">Carregando...</div>
+</div>
+
+<div class="card">
+    <h3>Posições abertas</h3>
+    <div id="positions">Carregando...</div>
+</div>
+
+<div class="card">
+    <h3>Histórico recente</h3>
+    <div id="history">Carregando...</div>
+</div>
+
+<div class="card">
+    <small>
+        Versão 4.4.3 — Operações exclusivamente simuladas.
+        Nenhuma ordem real é enviada à Kraken.
+    </small>
+</div>
+
+</div>
+
+<script>
+async function api(path, method = "GET") {
+    const response = await fetch(path, {method});
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.detail || "Erro na solicitação");
+    }
+
+    return data;
+}
+
+function money(value) {
+    return Number(value || 0).toFixed(4) + " USD";
+}
+
+async function refresh() {
+    try {
+        const status = await api("/api/status");
+
+        document.getElementById("status").innerHTML =
+            status.running
+            ? '<span class="good">MONITORAMENTO ATIVO</span>'
+            : '<span class="bad">MONITORAMENTO PARADO</span>';
+
+        const simulation = await api("/api/simulation");
+
+        document.getElementById("cash").textContent =
+            money(simulation.cash_usd);
+
+        document.getElementById("equity").textContent =
+            money(simulation.equity_usd);
+
+        document.getElementById("profit").textContent =
+            money(simulation.profit_usd);
+
+        document.getElementById("valuation").textContent =
+            simulation.valuation_complete
+            ? "Avaliação atualizada."
+            : "Atenção: avaliação incompleta. " +
+              (simulation.valuation_errors || []).join("; ");
+
+        const positions = simulation.positions || [];
+
+        document.getElementById("positions").innerHTML =
+            positions.length
+            ? positions.map(p =>
+                `<p>${p.symbol} — ${Number(p.quantity).toFixed(8)}
+                | Entrada: ${money(p.cost_usd)}</p>`
+              ).join("")
+            : "Nenhuma posição aberta.";
+
+        const markets = await api("/api/markets");
+
+        document.getElementById("markets").innerHTML =
+            markets.map(m =>
+                `<p>${m.symbol} — ${m.signal || "AGUARDANDO"}
+                | Preço: ${Number(m.price || 0).toFixed(4)}
+                | RSI: ${Number(m.rsi || 0).toFixed(2)}</p>`
+            ).join("");
+
+        const history = await api("/api/history");
+
+        document.getElementById("history").innerHTML =
+            history.trades.map(t =>
+                `<p>${t.symbol} — ${t.side}
+                | ${money(t.net_usd)}
+                | ${t.reason || ""}</p>`
+            ).join("") || "Nenhuma operação registrada.";
+
+    } catch (error) {
+        document.getElementById("status").textContent =
+            "Erro: " + error.message;
+    }
+}
+
+async function startBot() {
+    try {
+        await api("/api/start", "POST");
+        await refresh();
+    } catch (error) {
+        alert(error.message);
+    }
+}
+
+async function stopBot() {
+    try {
+        await api("/api/stop", "POST");
+        await refresh();
+    } catch (error) {
+        alert(error.message);
+    }
+}
+
+async function scan() {
+    try {
+        await api("/api/scan", "POST");
+        await refresh();
+    } catch (error) {
+        alert(error.message);
+    }
+}
+
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+# =========================================================
+# ROTAS PRINCIPAIS
 # =========================================================
 
 @app.get("/", response_class=HTMLResponse)
-async def home():
+def home():
+    return HTML_PAGE
 
-    return HTMLResponse(HTML_PAGE)
-
-
-# =========================================================
-# HEALTH
-# =========================================================
 
 @app.get("/api/health")
-async def health():
-
-    connected = False
-
-    try:
-
-        connected = await asyncio.to_thread(
-            lambda: (
-                db_execute(
-                    "SELECT 1 AS connected",
-                    fetch="one"
-                ).fetchone()["connected"] == 1
-            )
-        )
-
-    except Exception:
-
-        pass
+def health():
+    wallet = wallet_row()
 
     return {
         "status": "online",
@@ -880,24 +1105,13 @@ async def health():
         "version": APP_VERSION,
         "exchange": "kraken",
         "quote_currency": QUOTE,
-        "database": (
-            "connected"
-            if connected
-            else "disconnected"
-        ),
-        "time": datetime.now(
-            timezone.utc
-        ).isoformat()
+        "database": "connected" if wallet else "connected_wallet_missing",
+        "time": iso_now(),
     }
 
 
-# =========================================================
-# STATUS
-# =========================================================
-
 @app.get("/api/status")
-async def status():
-
+def status():
     return {
         "app": APP_NAME,
         "version": APP_VERSION,
@@ -906,168 +1120,171 @@ async def status():
         "quote_currency": QUOTE,
         "assets": ASSETS,
         "timeframe": TIMEFRAME,
-        "running": running,
+        "running": monitor_running,
         "orders_enabled": ORDERS_ENABLED,
         "simulation_enabled": True,
         "reserve_percent": RESERVE_PERCENT * 100,
-        "allocation_per_asset_percent": (
-            ALLOCATION_PER_ASSET * 100
-        ),
+        "allocation_per_asset_percent": ALLOCATION_PER_ASSET * 100,
         "stop_loss_cooldown_minutes": COOLDOWN_MINUTES,
-        "last_scan": last_scan
+        "last_scan": last_scan,
     }
 
-
-# =========================================================
-# MERCADOS
-# =========================================================
 
 @app.get("/api/markets")
-async def markets():
+def markets():
+    if last_scan_result:
+        return last_scan_result
 
-    return {
-        "results": last_scan_results,
-        "last_scan": last_scan
-    }
+    results = []
+
+    for asset in ASSETS:
+        try:
+            results.append(analyze_market(asset))
+        except Exception as exc:
+            results.append({
+                "asset": asset,
+                "symbol": get_symbol(asset),
+                "signal": "ERRO",
+                "error": str(exc),
+            })
+
+    return results
 
 
-@app.get("/api/scan")
+@app.post("/api/scan")
 async def scan():
+    results = await asyncio.to_thread(scan_markets)
 
     return {
-        "results": await scan_markets(),
-        "last_scan": last_scan
+        "status": "success",
+        "count": len(results),
+        "results": results,
+        "time": last_scan,
     }
 
-
-# =========================================================
-# INICIAR
-# =========================================================
 
 @app.post("/api/start")
 async def start():
+    global monitor_running, monitor_task
 
-    global running
-    global monitor_task
+    if monitor_running:
+        return {"status": "already_running"}
 
-    wallet_row()
+    monitor_running = True
 
-    if not running:
-
-        running = True
-
-        monitor_task = asyncio.create_task(
-            monitor_loop()
-        )
+    monitor_task = asyncio.create_task(monitor_loop())
 
     return {
-        "running": running,
-        "message": "Monitoramento de simulação iniciado."
+        "status": "started",
+        "orders_enabled": ORDERS_ENABLED,
+        "simulation_enabled": True,
     }
 
-
-# =========================================================
-# PARAR
-# =========================================================
 
 @app.post("/api/stop")
 async def stop():
+    global monitor_running
 
-    global running
-    global monitor_task
+    monitor_running = False
 
-    running = False
-
-    if monitor_task and not monitor_task.done():
-
-        monitor_task.cancel()
-
-    return {
-        "running": False,
-        "message": "Monitoramento interrompido."
-    }
+    return {"status": "stopping"}
 
 
 # =========================================================
-# CARTEIRA E RESULTADO
+# SIMULAÇÃO E PATRIMÔNIO
 # =========================================================
 
 @app.get("/api/simulation")
-async def simulation():
-
+def simulation():
     wallet = wallet_row()
+
+    if not wallet:
+        raise HTTPException(
+            status_code=503,
+            detail="Carteira não inicializada."
+        )
+
+    cash_usd = as_float(wallet["cash_usd"])
+    initial = as_float(wallet["initial_capital_usd"])
 
     positions = get_positions()
 
     gross_total = 0.0
     fee_total = 0.0
-
-    details = []
+    valuation_errors = []
+    position_results = []
 
     for position in positions:
+        symbol = position["symbol"]
+        quantity = as_float(position["quantity"])
 
         try:
+            ticker = exchange.fetch_ticker(symbol)
+            price = as_float(ticker.get("last"))
 
-            ticker = await asyncio.to_thread(
-                exchange.fetch_ticker,
-                position["symbol"]
-            )
+            if price <= 0:
+                raise RuntimeError("Preço de mercado inválido.")
 
-            price = float(ticker["last"])
-
-            gross = position["quantity"] * price
-
-            fee = gross * FEE_PERCENT
+            gross = quantity * price
+            estimated_fee = gross * FEE_PERCENT
 
             gross_total += gross
-            fee_total += fee
+            fee_total += estimated_fee
 
-            details.append({
-                **position,
+            position_results.append({
+                "symbol": symbol,
+                "quantity": quantity,
+                "entry_price": as_float(position["entry_price"]),
+                "cost_usd": as_float(position["cost_usd"]),
                 "current_price": price,
-                "gross_value_usd": gross,
-                "estimated_sell_fee_usd": fee,
-                "net_value_usd": gross - fee,
-                "pnl_usd": (
-                    gross
-                    - fee
-                    - position["cost_usd"]
-                )
+                "gross_usd": gross,
+                "estimated_sell_fee_usd": estimated_fee,
+                "net_usd": gross - estimated_fee,
             })
 
         except Exception as exc:
+            valuation_errors.append(f"{symbol}: {str(exc)}")
 
-            details.append({
-                **position,
-                "valuation_error": str(exc)
+            position_results.append({
+                "symbol": symbol,
+                "quantity": quantity,
+                "cost_usd": as_float(position["cost_usd"]),
+                "valuation_error": str(exc),
             })
 
-    equity = (
-        wallet["cash_usd"]
-        + gross_total
-        - fee_total
-    )
+    valuation_complete = len(valuation_errors) == 0
 
-    initial = wallet["initial_capital_usd"]
+    # Não apresenta patrimônio parcial como se fosse total.
+    if valuation_complete:
+        equity = cash_usd + gross_total - fee_total
+        profit = equity - initial
+    else:
+        equity = None
+        profit = None
 
     return {
-        "currency": "USD",
-        "initial_capital_brl": wallet["initial_capital_brl"],
-        "usd_brl_rate_at_start": wallet["usd_brl_rate_at_start"],
-        "initial_capital_usd": initial,
-        "cash_usd": wallet["cash_usd"],
-        "positions": details,
-        "gross_positions_value_usd": gross_total,
-        "estimated_sell_fees_usd": fee_total,
-        "net_liquidation_value_usd": (
-            gross_total - fee_total
+        "currency": QUOTE,
+        "initial_capital_brl": as_float(
+            wallet["initial_capital_brl"]
         ),
-        "net_equity_usd": equity,
-        "pnl_usd": equity - initial,
-        "pnl_percent": (
-            ((equity / initial) - 1) * 100
-            if initial else 0
-        )
+        "usd_brl_rate_at_start": as_float(
+            wallet["usd_brl_rate_at_start"]
+        ),
+        "initial_capital_usd": initial,
+        "cash_usd": cash_usd,
+        "gross_positions_usd": gross_total,
+        "estimated_sell_fees_usd": fee_total,
+        "equity_usd": equity,
+        "profit_usd": profit,
+        "profit_percent": (
+            (profit / initial) * 100
+            if valuation_complete and initial > 0
+            else None
+        ),
+        "valuation_complete": valuation_complete,
+        "valuation_errors": valuation_errors,
+        "positions": position_results,
+        "time": iso_now(),
     }
 
 
@@ -1076,19 +1293,20 @@ async def simulation():
 # =========================================================
 
 @app.get("/api/history")
-async def history(limit: int = 100):
+def history():
+    trades = db_execute("""
+        SELECT *
+        FROM trades
+        ORDER BY created_at DESC
+        LIMIT 100
+    """, fetch="all")
 
-    limit = max(1, min(limit, 500))
+    positions = get_positions()
 
-    rows = db_execute(
-        "SELECT * FROM trades ORDER BY created_at DESC LIMIT %s",
-        (limit,),
-        "all"
-    ).fetchall()
-
-    return {
-        "trades": rows
-    }
+    return jsonable_encoder({
+        "trades": trades,
+        "positions": positions,
+    })
 
 
 # =========================================================
@@ -1096,118 +1314,104 @@ async def history(limit: int = 100):
 # =========================================================
 
 @app.get("/api/backup")
-async def backup():
+def backup(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+
+    wallet = wallet_row()
+
+    positions = db_execute(
+        "SELECT * FROM positions ORDER BY id",
+        fetch="all"
+    )
+
+    trades = db_execute(
+        "SELECT * FROM trades ORDER BY id",
+        fetch="all"
+    )
+
+    cooldowns = db_execute(
+        "SELECT * FROM cooldowns ORDER BY symbol",
+        fetch="all"
+    )
+
+    data = {
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "wallet": wallet,
+        "positions": positions,
+        "trades": trades,
+        "cooldowns": cooldowns,
+        "backup_time": iso_now(),
+    }
 
     return JSONResponse(
-        {
-            "wallet": wallet_row(),
-            "positions": get_positions(),
-            "trades": db_execute(
-                "SELECT * FROM trades ORDER BY created_at",
-                fetch="all"
-            ).fetchall(),
-            "cooldowns": db_execute(
-                "SELECT * FROM cooldowns",
-                fetch="all"
-            ).fetchall()
-        },
+        content=jsonable_encoder(data),
         headers={
-            "Content-Disposition":
-            "attachment; filename=autotrader-backup.json"
+            "Content-Disposition": "attachment; filename=autotrader-backup.json"
         }
     )
 
 
 # =========================================================
-# RESET PROTEGIDO
+# RESET MANUAL PROTEGIDO
+# NÃO USAR PARA ESTA ATUALIZAÇÃO
 # =========================================================
 
 @app.post("/api/reset-simulation")
-async def reset_simulation(
+def reset_simulation(
     x_app_token: Optional[str] = Header(default=None)
 ):
-
     require_token(x_app_token)
 
-    fx = await asyncio.to_thread(
-        get_usd_brl
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Reset desativado nesta versão para proteger "
+            "a carteira e o histórico existentes."
+        )
     )
-
-    initial_usd = INITIAL_CAPITAL_BRL / fx
-
-    with db_transaction() as conn:
-
-        with conn.cursor() as cur:
-
-            cur.execute("DELETE FROM positions")
-            cur.execute("DELETE FROM trades")
-            cur.execute("DELETE FROM cooldowns")
-
-            cur.execute("""
-                UPDATE wallet
-                SET initial_capital_brl=%s,
-                    usd_brl_rate_at_start=%s,
-                    initial_capital_usd=%s,
-                    cash_usd=%s
-                WHERE id=1
-            """, (
-                INITIAL_CAPITAL_BRL,
-                fx,
-                initial_usd,
-                initial_usd
-            ))
-
-        conn.commit()
-
-    return {
-        "message": "Simulação reiniciada.",
-        "initial_capital_usd": initial_usd
-    }
 
 
 # =========================================================
-# CONSULTA READ-ONLY DA CONTA KRAKEN
+# CONSULTA DE CONTA KRAKEN - SOMENTE LEITURA
 # =========================================================
 
 @app.get("/api/account")
-async def account(
+def account(
     x_app_token: Optional[str] = Header(default=None)
 ):
-
     require_token(x_app_token)
 
-    api_key = os.getenv("KRAKEN_API_KEY")
-    secret = os.getenv("KRAKEN_API_SECRET")
-
-    if not api_key or not secret:
-
+    if not KRAKEN_API_KEY or not KRAKEN_API_SECRET:
         raise HTTPException(
-            status_code=400,
-            detail="Configure KRAKEN_API_KEY e KRAKEN_API_SECRET."
+            status_code=503,
+            detail="Credenciais Kraken não configuradas."
         )
 
     private_exchange = ccxt.kraken({
-        "apiKey": api_key,
-        "secret": secret,
-        "enableRateLimit": True
+        "apiKey": KRAKEN_API_KEY,
+        "secret": KRAKEN_API_SECRET,
+        "enableRateLimit": True,
+        "timeout": 20000,
     })
 
     try:
-
-        balance = await asyncio.to_thread(
-            private_exchange.fetch_balance
-        )
+        balance = private_exchange.fetch_balance()
 
         return {
+            "exchange": "Kraken",
             "mode": "read_only",
-            "balances": balance.get("free", {})
+            "orders_enabled": False,
+            "balances": balance.get("total", {}),
+            "time": iso_now(),
         }
 
     except Exception as exc:
+        logger.exception("Erro ao consultar conta Kraken.")
 
         raise HTTPException(
             status_code=502,
-            detail=str(exc)
+            detail=f"Falha ao consultar Kraken: {str(exc)}"
         )
 
 
@@ -1216,257 +1420,8 @@ async def account(
 # =========================================================
 
 @app.post("/api/order")
-async def order_blocked():
-
+def order():
     raise HTTPException(
         status_code=403,
-        detail=(
-            "Ordens reais desativadas nesta versão. "
-            "O robô opera somente em simulação."
-        )
+        detail="Ordens reais estão desativadas nesta versão."
     )
-
-
-# =========================================================
-# INTERFACE WEB
-# =========================================================
-
-HTML_PAGE = r"""
-<!doctype html>
-<html lang="pt-BR">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#101827">
-<title>AutoTrader IA</title>
-
-<style>
-*{box-sizing:border-box}
-body{
-    margin:0;
-    background:#0b1220;
-    color:#e8eef8;
-    font:15px Arial,sans-serif
-}
-main{
-    max-width:850px;
-    margin:auto;
-    padding:18px
-}
-.card{
-    background:#141f31;
-    border:1px solid #26364d;
-    border-radius:14px;
-    padding:16px;
-    margin:12px 0
-}
-h1{font-size:25px;margin:5px 0}
-h2{font-size:17px;margin:0 0 12px}
-.muted{color:#9fb0c7}
-button{
-    border:0;
-    border-radius:9px;
-    padding:12px 16px;
-    margin:5px 5px 5px 0;
-    font-weight:bold;
-    background:#2563eb;
-    color:white
-}
-.stop{background:#b42332}
-.secondary{background:#334155}
-.metric{
-    display:grid;
-    grid-template-columns:repeat(2,1fr);
-    gap:10px
-}
-.metric div{
-    background:#0d1727;
-    padding:12px;
-    border-radius:9px
-}
-.value{
-    font-size:20px;
-    font-weight:bold;
-    margin-top:5px
-}
-pre{
-    white-space:pre-wrap;
-    word-break:break-word;
-    color:#cbd5e1
-}
-</style>
-</head>
-
-<body>
-<main>
-
-<h1>
-AutoTrader IA
-<span class="muted">v4.4.2</span>
-</h1>
-
-<p class="muted">
-Kraken Spot · USD · Simulação · BTC / ETH / ADA / SOL
-</p>
-
-<div class="card">
-<h2>Controle</h2>
-
-<button onclick="post('/api/start')">
-Iniciar robô
-</button>
-
-<button class="stop" onclick="post('/api/stop')">
-Parar robô
-</button>
-
-<button class="secondary" onclick="getData()">
-Atualizar painel
-</button>
-
-<button class="secondary" onclick="scan()">
-Analisar mercados
-</button>
-
-<p id="status" class="muted">
-Carregando...
-</p>
-</div>
-
-<div class="card">
-<h2>Carteira simulada</h2>
-<div id="wallet" class="metric"></div>
-</div>
-
-<div class="card">
-<h2>Análise dos mercados</h2>
-<pre id="markets">Aguardando análise...</pre>
-</div>
-
-<div class="card">
-<h2>Últimas operações</h2>
-<pre id="history">Carregando...</pre>
-</div>
-
-<p class="muted">
-Ordens reais bloqueadas nesta versão.
-Valores de mercado e taxas são estimativas.
-</p>
-
-</main>
-
-<script>
-
-async function api(url,opts={}){
-
-    const response = await fetch(url,opts);
-    const data = await response.json();
-
-    if(!response.ok){
-        throw Error(data.detail || JSON.stringify(data));
-    }
-
-    return data;
-}
-
-async function post(url){
-
-    try{
-
-        const data = await api(url,{method:'POST'});
-
-        document.getElementById('status').textContent =
-            data.message || 'Comando executado';
-
-        getData();
-
-    }catch(error){
-
-        alert(error.message);
-    }
-}
-
-async function scan(){
-
-    try{
-
-        const data = await api('/api/scan');
-
-        document.getElementById('markets').textContent =
-            JSON.stringify(data.results,null,2);
-
-        getData();
-
-    }catch(error){
-
-        alert(error.message);
-    }
-}
-
-async function getData(){
-
-    try{
-
-        const [status,wallet,history,markets] =
-            await Promise.all([
-                api('/api/status'),
-                api('/api/simulation'),
-                api('/api/history'),
-                api('/api/markets')
-            ]);
-
-        document.getElementById('status').textContent =
-            `Robô: ${status.running?'ATIVO':'PARADO'} · `+
-            `Ordens reais: BLOQUEADAS · `+
-            `Última análise: ${status.last_scan||'—'}`;
-
-        document.getElementById('wallet').innerHTML = [
-
-            [
-                'Saldo disponível',
-                `$ ${Number(wallet.cash_usd).toFixed(4)}`
-            ],
-
-            [
-                'Patrimônio líquido',
-                `$ ${Number(wallet.net_equity_usd).toFixed(4)}`
-            ],
-
-            [
-                'Resultado',
-                `$ ${Number(wallet.pnl_usd).toFixed(4)}`
-            ],
-
-            [
-                'Rentabilidade',
-                `${Number(wallet.pnl_percent).toFixed(2)}%`
-            ]
-
-        ].map(item => `
-            <div>
-                <span class="muted">${item[0]}</span>
-                <div class="value">${item[1]}</div>
-            </div>
-        `).join('');
-
-        document.getElementById('markets').textContent =
-            JSON.stringify(markets.results,null,2);
-
-        document.getElementById('history').textContent =
-            JSON.stringify(history.trades.slice(0,20),null,2);
-
-    }catch(error){
-
-        document.getElementById('status').textContent =
-            'Erro: '+error.message;
-    }
-}
-
-getData();
-
-setInterval(getData,30000);
-
-</script>
-</body>
-</html>
-"""
