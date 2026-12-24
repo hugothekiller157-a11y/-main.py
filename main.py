@@ -1,5 +1,7 @@
 
+import asyncio
 import os
+import threading
 from datetime import datetime, timezone
 
 import ccxt
@@ -8,45 +10,43 @@ from fastapi.responses import HTMLResponse
 
 # ==========================================
 # BINANCE AUTOTRADER IA
-# Versão inicial: análise de mercado
-# Sem envio de ordens reais
+# Fonte de dados: Kraken Spot pública
+# Sem chaves de API e sem ordens reais
 # ==========================================
 
-APP_MODE = os.getenv("APP_MODE", "testnet")
+APP_NAME = "Binance AutoTrader IA"
+EXCHANGE_NAME = "Kraken"
+
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
-SYMBOLS = os.getenv(
-    "SYMBOLS",
-    "BTC/USDT,ETH/USDT,ADA/USDT,SOL/USDT"
-).split(",")
+POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "60")))
+CANDLE_LIMIT = 250
 
-API_KEY = os.getenv("BINANCE_API_KEY", "")
-API_SECRET = os.getenv("BINANCE_API_SECRET", "")
+SYMBOLS = [
+    "BTC/USD",
+    "ETH/USD",
+    "ADA/USD",
+    "SOL/USD"
+]
 
-# Proteção permanente nesta versão
 ORDERS_ENABLED = False
 
-app = FastAPI(
-    title="Binance AutoTrader IA",
-    version="1.0.0"
-)
-
-exchange_config = {
+exchange = ccxt.kraken({
     "enableRateLimit": True,
     "timeout": 20000
-}
+})
 
-if API_KEY and API_SECRET:
-    exchange_config["apiKey"] = API_KEY
-    exchange_config["secret"] = API_SECRET
-
-exchange = ccxt.binance(exchange_config)
-
-if APP_MODE == "testnet":
-    exchange.set_sandbox_mode(True)
+app = FastAPI(
+    title=APP_NAME,
+    version="2.0.0"
+)
 
 running = False
 last_scan = None
 last_results = []
+last_error = None
+
+scan_lock = asyncio.Lock()
+monitor_task = None
 
 
 # ==========================================
@@ -58,9 +58,8 @@ def ema(values, period):
     if len(values) < period:
         return None
 
-    alpha = 2 / (period + 1)
-
     result = sum(values[:period]) / period
+    alpha = 2 / (period + 1)
 
     for value in values[period:]:
         result = (
@@ -80,9 +79,7 @@ def rsi(values, period=14):
     losses = []
 
     for i in range(1, len(values)):
-
         change = values[i] - values[i - 1]
-
         gains.append(max(change, 0))
         losses.append(max(-change, 0))
 
@@ -90,7 +87,6 @@ def rsi(values, period=14):
     avg_loss = sum(losses[:period]) / period
 
     for i in range(period, len(gains)):
-
         avg_gain = (
             avg_gain * (period - 1) + gains[i]
         ) / period
@@ -100,7 +96,7 @@ def rsi(values, period=14):
         ) / period
 
     if avg_loss == 0:
-        return 100
+        return 100.0
 
     rs = avg_gain / avg_loss
 
@@ -110,10 +106,9 @@ def rsi(values, period=14):
 def analyze(closes):
 
     if len(closes) < 205:
-
         return {
             "signal": "WAIT",
-            "reason": "Dados insuficientes."
+            "reason": "Dados insuficientes para os indicadores."
         }
 
     ema9 = ema(closes, 9)
@@ -123,68 +118,86 @@ def analyze(closes):
 
     price = closes[-1]
 
-    if (
-        ema9 is not None
-        and ema21 is not None
-        and ema200 is not None
-        and rsi14 is not None
-    ):
-
-        if (
-            ema9 > ema21
-            and price > ema200
-            and 45 <= rsi14 <= 68
-        ):
-
-            signal = "BUY_SETUP"
-            reason = "Possível oportunidade. Aguardar confirmação."
-
-        else:
-
-            signal = "WAIT"
-            reason = "Condições de entrada não confirmadas."
-
+    if any(value is None for value in [
+        ema9, ema21, ema200, rsi14
+    ]):
         return {
-            "signal": signal,
-            "reason": reason,
-            "ema9": round(ema9, 8),
-            "ema21": round(ema21, 8),
-            "ema200": round(ema200, 8),
-            "rsi14": round(rsi14, 2)
+            "signal": "WAIT",
+            "reason": "Não foi possível calcular os indicadores."
         }
 
+    if (
+        ema9 > ema21
+        and price > ema200
+        and 45 <= rsi14 <= 68
+    ):
+        signal = "BUY_SETUP"
+        reason = (
+            "Possível configuração técnica favorável. "
+            "Não é uma ordem de compra."
+        )
+    else:
+        signal = "WAIT"
+        reason = "Condições técnicas de entrada não confirmadas."
+
     return {
-        "signal": "WAIT",
-        "reason": "Indicadores indisponíveis."
+        "signal": signal,
+        "reason": reason,
+        "ema9": round(ema9, 8),
+        "ema21": round(ema21, 8),
+        "ema200": round(ema200, 8),
+        "rsi14": round(rsi14, 2)
     }
 
 
 # ==========================================
-# ANÁLISE BINANCE
+# CONSULTA DE MERCADO KRAKEN
 # ==========================================
 
 def scan_market():
 
     global last_scan
     global last_results
+    global last_error
 
     results = []
 
+    try:
+        exchange.load_markets()
+    except Exception as error:
+        last_error = str(error)
+        raise RuntimeError(
+            "Não foi possível carregar os mercados da Kraken: "
+            + str(error)
+        )
+
     for symbol in SYMBOLS:
 
-        symbol = symbol.strip()
-
         try:
+
+            if symbol not in exchange.markets:
+                raise ValueError(
+                    "Par não encontrado na Kraken: " + symbol
+                )
 
             candles = exchange.fetch_ohlcv(
                 symbol,
                 timeframe=TIMEFRAME,
-                limit=250
+                limit=CANDLE_LIMIT
             )
+
+            if not candles or len(candles) < 205:
+                raise ValueError(
+                    "Histórico insuficiente de candles."
+                )
+
+            # Ignora o candle mais recente, que pode
+            # ainda estar em formação.
+            closed_candles = candles[:-1]
 
             closes = [
                 float(candle[4])
-                for candle in candles
+                for candle in closed_candles
             ]
 
             ticker = exchange.fetch_ticker(symbol)
@@ -201,54 +214,84 @@ def scan_market():
                     key: value
                     for key, value in analysis.items()
                     if key not in ("signal", "reason")
-                }
+                },
+                "source": EXCHANGE_NAME
             })
 
         except Exception as error:
 
             results.append({
                 "symbol": symbol,
+                "price": None,
                 "signal": "ERROR",
-                "reason": str(error)
+                "reason": str(error),
+                "source": EXCHANGE_NAME
             })
 
     last_results = results
+    last_scan = datetime.now(timezone.utc).isoformat()
 
-    last_scan = datetime.now(
-        timezone.utc
-    ).isoformat()
+    errors = [
+        item for item in results
+        if item["signal"] == "ERROR"
+    ]
+
+    last_error = (
+        f"{len(errors)} ativo(s) com erro."
+        if errors else None
+    )
 
     return results
 
 
+async def safe_scan():
+
+    async with scan_lock:
+        return await asyncio.to_thread(scan_market)
+
+
 # ==========================================
-# PAINEL VISUAL
+# MONITORAMENTO AUTOMÁTICO
+# ==========================================
+
+async def monitoring_loop():
+
+    global running
+
+    while running:
+
+        try:
+            await safe_scan()
+
+        except Exception as error:
+            global last_error
+            last_error = str(error)
+
+        if not running:
+            break
+
+        await asyncio.sleep(POLL_SECONDS)
+
+
+# ==========================================
+# PAINEL HTML
 # ==========================================
 
 HTML = """
 <!DOCTYPE html>
 <html lang="pt-BR">
-
 <head>
-
 <meta charset="UTF-8">
-
-<meta name="viewport"
-content="width=device-width, initial-scale=1">
-
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#101827">
-
 <title>Binance AutoTrader IA</title>
 
 <style>
-
-* {
-    box-sizing: border-box;
-}
+* { box-sizing: border-box; }
 
 body {
     margin: 0;
-    padding: 20px;
+    padding: 18px;
     background: #0b1220;
     color: white;
     font-family: Arial, sans-serif;
@@ -259,26 +302,25 @@ main {
     margin: auto;
 }
 
-h1 {
-    color: #f0b90b;
-}
+h1 { color: #f0b90b; }
 
 .notice {
     background: #332a16;
+    border: 1px solid #705a24;
     padding: 15px;
     border-radius: 12px;
-    margin: 20px 0;
+    margin: 18px 0;
     line-height: 1.5;
 }
 
 button {
-    padding: 13px 18px;
-    margin: 5px;
     border: 0;
     border-radius: 9px;
+    padding: 13px 16px;
+    margin: 5px 3px;
     font-weight: bold;
     background: #f0b90b;
-    color: black;
+    color: #111;
 }
 
 .secondary {
@@ -296,9 +338,10 @@ button {
 
 .card {
     background: #131f31;
-    padding: 16px;
-    border-radius: 12px;
     border: 1px solid #26364d;
+    border-radius: 12px;
+    padding: 16px;
+    overflow-wrap: anywhere;
 }
 
 .price {
@@ -317,6 +360,11 @@ button {
     font-weight: bold;
 }
 
+.error {
+    color: #ff7777;
+    font-weight: bold;
+}
+
 .small {
     color: #aab8cc;
     font-size: 13px;
@@ -324,56 +372,34 @@ button {
 }
 
 </style>
-
 </head>
 
 <body>
-
 <main>
 
 <h1>Binance AutoTrader IA</h1>
 
 <p class="small">
-Inteligência de análise de criptomoedas
+Análise técnica de criptomoedas | Dados públicos Kraken
 </p>
 
 <div class="notice">
-
 <strong>PROTEÇÃO ATIVA</strong><br>
-
-Modo de análise. Nenhuma ordem real será enviada.
-Seu capital permanece fora deste sistema.
-
+Consulta pública de mercado. Nenhuma ordem é enviada.
+Não é necessário fornecer chave da Binance ou Kraken.
 </div>
 
-<button onclick="scan()">
-ANALISAR MERCADO
-</button>
-
-<button class="secondary" onclick="start()">
-INICIAR MONITORAMENTO
-</button>
-
-<button class="secondary" onclick="stop()">
-PAUSAR
-</button>
+<button onclick="scan()">ANALISAR MERCADO</button>
+<button class="secondary" onclick="start()">INICIAR MONITORAMENTO</button>
+<button class="secondary" onclick="stop()">PAUSAR</button>
 
 <h2>Ativos monitorados</h2>
-
 <div id="cards" class="grid">
-
-<div class="card">
-Aguardando análise...
-</div>
-
+    <div class="card">Aguardando análise...</div>
 </div>
 
 <h3>Status do sistema</h3>
-
-<div id="status" class="card small">
-Inicializando...
-</div>
-
+<div id="status" class="card small">Conectando...</div>
 <p id="updated" class="small"></p>
 
 </main>
@@ -381,22 +407,17 @@ Inicializando...
 <script>
 
 async function request(path, method="GET") {
-
-    const response = await fetch(path, {
-        method: method
-    });
-
+    const response = await fetch(path, {method});
     const data = await response.json();
 
     if (!response.ok) {
-        throw new Error(data.detail || "Erro");
+        throw new Error(data.detail || "Erro na consulta");
     }
 
     return data;
 }
 
-function price(value) {
-
+function formatPrice(value) {
     if (value === null || value === undefined) {
         return "—";
     }
@@ -406,63 +427,103 @@ function price(value) {
     });
 }
 
+function makeElement(tag, className, text) {
+    const el = document.createElement(tag);
+    el.className = className || "";
+    el.textContent = text || "";
+    return el;
+}
+
 function render(results) {
 
     const cards = document.getElementById("cards");
+    cards.replaceChildren();
 
-    cards.innerHTML = results.map(item => {
+    for (const item of results) {
 
-        const buy = item.signal === "BUY_SETUP";
+        const card = makeElement("div", "card", "");
+        card.appendChild(
+            makeElement("strong", "", item.symbol)
+        );
 
-        return `
+        card.appendChild(
+            makeElement(
+                "div",
+                "price",
+                formatPrice(item.price) + " USD"
+            )
+        );
 
-        <div class="card">
+        let signalText = "AGUARDAR";
+        let signalClass = "wait";
 
-            <strong>${item.symbol}</strong>
+        if (item.signal === "BUY_SETUP") {
+            signalText = "POSSÍVEL SETUP";
+            signalClass = "buy";
+        }
 
-            <div class="price">
-                ${price(item.price)} USDT
-            </div>
+        if (item.signal === "ERROR") {
+            signalText = "ERRO";
+            signalClass = "error";
+        }
 
-            <div class="${buy ? "buy" : "wait"}">
-                ${
-                    buy
-                    ? "POSSÍVEL SETUP"
-                    : item.signal === "ERROR"
-                    ? "ERRO"
-                    : "AGUARDAR"
-                }
-            </div>
+        card.appendChild(
+            makeElement("div", signalClass, signalText)
+        );
 
-            <p class="small">
-                ${item.reason}
-            </p>
+        card.appendChild(
+            makeElement("p", "small", item.reason)
+        );
 
-            <p class="small">
-                Variação 24h:
-                ${price(item.change_24h)}%
-            </p>
+        if (item.change_24h !== undefined &&
+            item.change_24h !== null) {
+            card.appendChild(
+                makeElement(
+                    "p",
+                    "small",
+                    "Variação 24h: " +
+                    formatPrice(item.change_24h) + "%"
+                )
+            );
+        }
 
-        </div>
+        if (item.indicators) {
+            const i = item.indicators;
 
-        `;
+            card.appendChild(
+                makeElement(
+                    "p",
+                    "small",
+                    "EMA 9: " + formatPrice(i.ema9) +
+                    " | EMA 21: " + formatPrice(i.ema21)
+                )
+            );
 
-    }).join("");
+            card.appendChild(
+                makeElement(
+                    "p",
+                    "small",
+                    "EMA 200: " + formatPrice(i.ema200) +
+                    " | RSI: " + formatPrice(i.rsi14)
+                )
+            );
+        }
+
+        card.appendChild(
+            makeElement("p", "small", "Fonte: Kraken")
+        );
+
+        cards.appendChild(card);
+    }
 }
 
 async function scan() {
 
     const status = document.getElementById("status");
-
-    status.textContent = "Consultando mercado...";
+    status.textContent = "Consultando dados públicos da Kraken...";
 
     try {
-
-        const data = await request(
-            "/api/scan",
-            "POST"
-        );
-
+        const data = await request("/api/scan", "POST");
         render(data.results);
 
         document.getElementById("updated").textContent =
@@ -470,130 +531,156 @@ async function scan() {
             new Date(data.last_scan).toLocaleString("pt-BR");
 
         status.textContent =
-            "Análise concluída. Ordens reais desativadas.";
+            "Consulta concluída. Ordens reais desativadas.";
 
     } catch (error) {
-
         status.textContent = error.message;
-
     }
 }
 
 async function start() {
 
+    const status = document.getElementById("status");
+
     try {
-
-        const data = await request(
-            "/api/start",
-            "POST"
-        );
-
-        document.getElementById("status").textContent =
-            data.message;
-
+        const data = await request("/api/start", "POST");
+        status.textContent = data.message;
     } catch (error) {
-
-        document.getElementById("status").textContent =
-            error.message;
-
+        status.textContent = error.message;
     }
 }
 
 async function stop() {
 
+    const status = document.getElementById("status");
+
     try {
-
-        const data = await request(
-            "/api/stop",
-            "POST"
-        );
-
-        document.getElementById("status").textContent =
-            data.message;
-
+        const data = await request("/api/stop", "POST");
+        status.textContent = data.message;
     } catch (error) {
-
-        document.getElementById("status").textContent =
-            error.message;
-
+        status.textContent = error.message;
     }
 }
 
-request("/api/status")
-.then(data => {
+async function refreshStatus() {
 
-    document.getElementById("status").textContent =
-        data.message;
+    try {
+        const data = await request("/api/status");
 
-});
+        document.getElementById("status").textContent =
+            data.running
+            ? "Monitoramento automático ativo."
+            : "Sistema online. Monitoramento pausado.";
+
+        if (data.results && data.results.length) {
+            render(data.results);
+        }
+
+    } catch (error) {
+        document.getElementById("status").textContent =
+            error.message;
+    }
+}
+
+refreshStatus();
 
 </script>
-
 </body>
 </html>
 """
 
 
 # ==========================================
-# ROTAS DO SISTEMA
+# ROTAS
 # ==========================================
 
 @app.get("/", response_class=HTMLResponse)
-def home():
+async def home():
     return HTML
 
 
 @app.get("/api/health")
-def health():
+async def health():
 
     return {
         "status": "online",
-        "mode": APP_MODE,
+        "application": APP_NAME,
+        "data_source": EXCHANGE_NAME,
         "orders_enabled": ORDERS_ENABLED
     }
 
 
 @app.get("/api/status")
-def status():
+async def status():
 
     return {
         "running": running,
-        "mode": APP_MODE,
+        "mode": "public_market_data",
+        "exchange": EXCHANGE_NAME,
+        "symbols": SYMBOLS,
+        "timeframe": TIMEFRAME,
         "last_scan": last_scan,
         "results": last_results,
+        "error": last_error,
         "orders_enabled": ORDERS_ENABLED,
-        "message": "Execução de ordens bloqueada."
+        "message": (
+            "Dados públicos da Kraken. "
+            "Execução de ordens desativada."
+        )
     }
 
 
 @app.post("/api/scan")
-def scan():
+async def scan():
 
-    return {
-        "results": scan_market(),
-        "last_scan": last_scan
-    }
+    try:
+        results = await safe_scan()
+
+        return {
+            "results": results,
+            "last_scan": last_scan,
+            "exchange": EXCHANGE_NAME,
+            "orders_enabled": ORDERS_ENABLED
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=str(error)
+        )
 
 
 @app.post("/api/start")
-def start():
+async def start():
 
     global running
+    global monitor_task
+
+    if running and monitor_task and not monitor_task.done():
+        return {
+            "running": True,
+            "message": "Monitoramento já está ativo."
+        }
 
     running = True
+    monitor_task = asyncio.create_task(monitoring_loop())
 
     return {
         "running": True,
-        "message": "Monitoramento visual ativado."
+        "message": "Monitoramento automático iniciado."
     }
 
 
 @app.post("/api/stop")
-def stop():
+async def stop():
 
     global running
+    global monitor_task
 
     running = False
+
+    if monitor_task and not monitor_task.done():
+        monitor_task.cancel()
 
     return {
         "running": False,
