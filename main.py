@@ -7,13 +7,14 @@ from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager, contextmanager
 
 import ccxt
+from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
 
 # =========================================================
-# AUTOTRADER IA v4.4.1 — KRAKEN SPOT + POSTGRESQL NEON
+# AUTOTRADER IA v4.4.1 — KRAKEN SPOT + NEON
 # =========================================================
 
 APP_VERSION = "4.4.1"
@@ -36,7 +37,7 @@ STOP_LOSS_COOLDOWN_MINUTES = 45
 SCAN_INTERVAL = 60
 MIN_ORDER_USD = 1.00
 
-# Ordens reais permanecem bloqueadas.
+# Segurança: operações reais bloqueadas.
 ORDERS_ENABLED = False
 
 API_KEY = os.getenv("KRAKEN_API_KEY", "")
@@ -67,11 +68,10 @@ def now():
 
 
 # =========================================================
-# BANCO DE DADOS
+# BANCO POSTGRESQL NEON
 # =========================================================
 
 class QueryResult:
-    """Resultado independente da conexão do PostgreSQL."""
 
     def __init__(self, rows=None, rowcount=0):
         self.rows = list(rows or [])
@@ -91,6 +91,7 @@ class QueryResult:
 class Database:
 
     def __init__(self, database_url):
+
         if not database_url:
             raise RuntimeError(
                 "DATABASE_URL não configurada no Render."
@@ -104,7 +105,8 @@ class Database:
             open=False,
             kwargs={
                 "connect_timeout": 20,
-                "application_name": "AutoTraderIA"
+                "application_name": "AutoTraderIA",
+                "row_factory": dict_row
             }
         )
 
@@ -113,27 +115,26 @@ class Database:
         self.ping()
 
     def ping(self):
+
         with self.pool.connection() as conn:
+
             row = conn.execute(
                 "SELECT 1 AS connected"
             ).fetchone()
 
             if not row or row["connected"] != 1:
                 raise RuntimeError(
-                    "Teste de conexão com PostgreSQL falhou."
+                    "Teste de conexão PostgreSQL falhou."
                 )
 
         return True
 
     def execute(self, sql, params=()):
-        """
-        Executa uma instrução isolada.
-        O pool administra conexões e transações.
-        """
 
         sql = sql.replace("?", "%s")
 
         with self.pool.connection() as conn:
+
             cursor = conn.execute(sql, params)
 
             rows = (
@@ -149,21 +150,20 @@ class Database:
 
     @contextmanager
     def transaction(self):
-        """
-        Transação atômica para operações que alteram
-        mais de uma tabela.
-        """
 
         with self.pool.connection() as conn:
+
             with conn.transaction():
                 yield conn
 
     def close(self):
+
         if self.pool:
             self.pool.close()
 
 
 def connect_db():
+
     global db
 
     new_db = Database(DATABASE_URL)
@@ -218,10 +218,7 @@ def connect_db():
 
     db = new_db
 
-    print(
-        "PostgreSQL Neon conectado. "
-        "Tabelas verificadas."
-    )
+    print("PostgreSQL Neon conectado e tabelas verificadas.")
 
 
 # =========================================================
@@ -233,6 +230,7 @@ def get_usd_brl():
     configured = os.getenv("USD_BRL_RATE")
 
     if configured:
+
         rate = float(configured)
 
         if rate <= 0:
@@ -312,7 +310,7 @@ def wallet_data():
 
 
 # =========================================================
-# INDICADORES
+# INDICADORES TÉCNICOS
 # =========================================================
 
 def ema(values, period):
@@ -321,10 +319,10 @@ def ema(values, period):
         return None
 
     multiplier = 2 / (period + 1)
-
     result = sum(values[:period]) / period
 
     for value in values[period:]:
+
         result = (
             (value - result) * multiplier
             + result
@@ -444,6 +442,7 @@ def get_active_cooldown(asset):
         return None
 
     try:
+
         until = datetime.fromisoformat(row["until_at"])
 
         if until.tzinfo is None:
@@ -460,6 +459,7 @@ def get_active_cooldown(asset):
         return None
 
     except Exception:
+
         db.execute(
             "DELETE FROM cooldowns WHERE asset=%s",
             (asset,)
@@ -476,14 +476,11 @@ def close_position(asset, price, reason):
 
     with db.transaction() as conn:
 
-        position = conn.execute(
-            """
+        position = conn.execute("""
             SELECT * FROM positions
             WHERE asset=%s
             FOR UPDATE
-            """,
-            (asset,)
-        ).fetchone()
+        """, (asset,)).fetchone()
 
         if not position:
             return None
@@ -558,7 +555,7 @@ def close_position(asset, price, reason):
 
 
 # =========================================================
-# PROCESSAR SIMULAÇÃO
+# MOTOR DE SIMULAÇÃO
 # =========================================================
 
 def process_simulation(asset, symbol, price, signal):
@@ -593,6 +590,7 @@ def process_simulation(asset, symbol, price, signal):
     cooldown = get_active_cooldown(asset)
 
     if cooldown:
+
         return {
             "asset": asset,
             "side": "BLOQUEADO",
@@ -602,14 +600,15 @@ def process_simulation(asset, symbol, price, signal):
 
     with db.transaction() as conn:
 
-        wallet = conn.execute(
-            "SELECT * FROM wallet WHERE id=1 FOR UPDATE"
-        ).fetchone()
+        wallet = conn.execute("""
+            SELECT * FROM wallet
+            WHERE id=1
+            FOR UPDATE
+        """).fetchone()
 
         if not wallet:
             return None
 
-        # Proteção contra posição duplicada.
         existing = conn.execute(
             "SELECT asset FROM positions WHERE asset=%s",
             (asset,)
@@ -636,6 +635,7 @@ def process_simulation(asset, symbol, price, signal):
         investment = total_cost / (1 + FEE_PERCENT)
 
         if investment < MIN_ORDER_USD:
+
             return {
                 "asset": asset,
                 "side": "NENHUMA",
@@ -697,7 +697,7 @@ def process_simulation(asset, symbol, price, signal):
 
 
 # =========================================================
-# ANÁLISE DE MERCADOS
+# ANÁLISE DOS MERCADOS
 # =========================================================
 
 async def scan_markets():
@@ -705,7 +705,7 @@ async def scan_markets():
     global last_scan, last_results
 
     if db is None:
-        raise RuntimeError("Banco indisponível.")
+        raise RuntimeError("Banco de simulação indisponível.")
 
     async with simulation_lock:
 
@@ -720,6 +720,7 @@ async def scan_markets():
             symbol = f"{asset}/{QUOTE}"
 
             try:
+
                 market = markets.get(symbol)
 
                 if (
@@ -797,7 +798,7 @@ async def monitor_loop():
 
 
 # =========================================================
-# LIFESPAN
+# INICIALIZAÇÃO
 # =========================================================
 
 @asynccontextmanager
@@ -848,16 +849,21 @@ async def home():
 
 
 # =========================================================
-# HEALTH — TESTE REAL DO NEON
+# HEALTH — TESTA A CONEXÃO REAL COM NEON
 # =========================================================
 
 @app.get("/api/health")
 async def health():
 
-    try:
-        await asyncio.to_thread(db.ping)
+    if db is None:
+        raise HTTPException(
+            503,
+            "Banco PostgreSQL não inicializado."
+        )
 
-        database_status = "connected"
+    try:
+
+        await asyncio.to_thread(db.ping)
 
     except Exception as error:
 
@@ -873,7 +879,7 @@ async def health():
         "version": APP_VERSION,
         "exchange": "kraken",
         "quote_currency": QUOTE,
-        "database": database_status,
+        "database": "connected",
         "time": now()
     }
 
@@ -909,7 +915,7 @@ async def status():
 
 
 # =========================================================
-# MERCADOS
+# MERCADOS DISPONÍVEIS
 # =========================================================
 
 @app.get("/api/markets")
@@ -978,7 +984,7 @@ async def scan():
 
 
 # =========================================================
-# INICIAR
+# INICIAR MONITORAMENTO
 # =========================================================
 
 @app.post("/api/start")
@@ -1016,6 +1022,7 @@ async def start():
         )
 
     if running:
+
         return {
             "status": "already_running",
             "running": True
@@ -1038,7 +1045,7 @@ async def start():
 
 
 # =========================================================
-# PARAR
+# PARAR MONITORAMENTO
 # =========================================================
 
 @app.post("/api/stop")
@@ -1297,7 +1304,6 @@ async def reset_simulation():
             "Pare o monitoramento antes de reiniciar."
         )
 
-    # Obter o câmbio antes de apagar a carteira.
     try:
 
         fx = await asyncio.to_thread(get_usd_brl)
@@ -1346,7 +1352,7 @@ async def reset_simulation():
 
 
 # =========================================================
-# CONSULTA KRAKEN — SOMENTE LEITURA
+# CONTA KRAKEN — SOMENTE LEITURA
 # =========================================================
 
 @app.get("/api/account")
