@@ -1,3 +1,4 @@
+
 """
 AutoTrader IA 5.8.0 — Motor Adaptativo
 
@@ -13,8 +14,7 @@ Módulo independente de análise e simulação.
 - Validação walk-forward com curva de patrimônio composta.
 """
 
-from dataclasses import dataclass, asdict
-from typing import Optional
+from dataclasses import dataclass
 import math
 import statistics
 
@@ -43,7 +43,7 @@ class EngineConfig:
     min_fold_candles: int = 30
 
     # Mantido por compatibilidade.
-    # A versão 5.8.0 não realiza otimização de parâmetros.
+    # Esta versão não realiza otimização de parâmetros.
     max_parameter_step: float = 0.10
 
 
@@ -52,7 +52,9 @@ def _validate_config(config=None):
         config = EngineConfig()
 
     if not isinstance(config, EngineConfig):
-        raise TypeError("config deve ser uma instância de EngineConfig")
+        raise TypeError(
+            "config deve ser uma instância de EngineConfig"
+        )
 
     if not 0 <= config.fee_rate < 1:
         raise ValueError("fee_rate inválido")
@@ -103,10 +105,17 @@ def _normalize_candles(candles):
             low = float(candle["low"])
             close = float(candle["close"])
             volume = float(candle.get("volume", 0) or 0)
+
         except (KeyError, TypeError, ValueError):
             raise ValueError("OHLC do candle inválido")
 
-        values = [open_price, high, low, close, volume]
+        values = [
+            open_price,
+            high,
+            low,
+            close,
+            volume
+        ]
 
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Candle contém valores não finitos")
@@ -231,7 +240,10 @@ def detect_regime(candles):
             "trend_strength": None
         }
 
-    closes = [candle["close"] for candle in data]
+    closes = [
+        candle["close"]
+        for candle in data
+    ]
 
     ema_fast = _ema(closes, 20)
     ema_slow = _ema(closes, 50)
@@ -291,7 +303,9 @@ def detect_regime(candles):
         "volatility": round(volatility, 6),
         "trend_strength": round(trend_strength, 6)
     }
-    def generate_strategy_signals(candles):
+
+
+def generate_strategy_signals(candles):
     data = _normalize_candles(candles)
 
     count = len(data)
@@ -305,7 +319,10 @@ def detect_regime(candles):
     if count < MIN_CANDLES:
         return signals
 
-    closes = [c["close"] for c in data]
+    closes = [
+        candle["close"]
+        for candle in data
+    ]
 
     for i in range(INDICATOR_WARMUP, count):
         history = closes[:i + 1]
@@ -323,21 +340,21 @@ def detect_regime(candles):
 
         close = closes[i]
 
-        # Estratégia de tendência
+        # Estratégia de tendência.
         if ema_fast > ema_slow and close > ema_fast:
             signals["trend"][i] = 1
 
         elif ema_fast < ema_slow or close < ema_fast:
             signals["trend"][i] = -1
 
-        # Reversão à média
+        # Reversão à média.
         if rsi_value < 30:
             signals["mean_reversion"][i] = 1
 
         elif rsi_value > 70:
             signals["mean_reversion"][i] = -1
 
-        # Rompimento usando somente candles anteriores
+        # Rompimento usando somente candles anteriores.
         lookback = 20
 
         if i >= lookback:
@@ -434,7 +451,9 @@ def backtest_strategy(
         raise TypeError("signals deve ser uma lista")
 
     if len(signals) != len(data):
-        raise ValueError("Quantidade de sinais diferente dos candles")
+        raise ValueError(
+            "Quantidade de sinais diferente dos candles"
+        )
 
     count = len(data)
 
@@ -486,7 +505,9 @@ def backtest_strategy(
 
                 cash = gross_value - exit_fee
 
-                net_return = cash / position["capital"] - 1
+                net_return = (
+                    cash / position["capital"] - 1
+                )
 
                 trades.append({
                     "entry_price": position["entry_price"],
@@ -516,7 +537,9 @@ def backtest_strategy(
 
                 cash = gross_value - exit_fee
 
-                net_return = cash / position["capital"] - 1
+                net_return = (
+                    cash / position["capital"] - 1
+                )
 
                 trades.append({
                     "entry_price": position["entry_price"],
@@ -531,7 +554,7 @@ def backtest_strategy(
                 closed_this_candle = True
 
         # Entrada somente se não houve fechamento nesta vela.
-        # Isso impede reutilizar um sinal antigo após stop/alvo.
+        # Impede reutilizar um sinal antigo após stop ou alvo.
         if (
             quantity == 0
             and not closed_this_candle
@@ -567,7 +590,8 @@ def backtest_strategy(
 
         equity_curve.append(equity)
 
-    # Fecha eventual posição restante no fechamento do último candle.
+    # Fecha eventual posição restante no fechamento
+    # do último candle.
     if position is not None:
         last_close = data[-1]["close"]
 
@@ -580,7 +604,9 @@ def backtest_strategy(
 
         cash = gross_value - exit_fee
 
-        net_return = cash / position["capital"] - 1
+        net_return = (
+            cash / position["capital"] - 1
+        )
 
         trades.append({
             "entry_price": position["entry_price"],
@@ -659,7 +685,10 @@ def backtest_strategy(
         "expectancy": round(expectancy, 8),
         "profit_factor": round(profit_factor, 4),
         "equity_curve": equity_curve
-    }def _walk_forward_evaluation(candles, signals, config):
+    }
+
+
+def _walk_forward_evaluation(candles, signals, config):
     data = _normalize_candles(candles)
 
     count = len(data)
@@ -677,7 +706,9 @@ def backtest_strategy(
             "equity_curve": [1.0]
         }
 
-    test_start = int(count * (1 - config.test_fraction))
+    test_start = int(
+        count * (1 - config.test_fraction)
+    )
 
     test_start = max(
         INDICATOR_WARMUP + 1,
@@ -733,9 +764,9 @@ def backtest_strategy(
 
         local_begin = begin - warmup_start
 
-        # O sinal do candle anterior ao início do fold
-        # pode gerar uma execução na abertura do primeiro
-        # candle da janela de teste.
+        # Começa no sinal do candle imediatamente anterior
+        # ao início do fold. A execução ocorre na abertura
+        # do primeiro candle da janela de teste.
         local_start = max(
             0,
             local_begin - 1
@@ -848,8 +879,7 @@ def backtest_strategy(
     else:
         profit_factor = 0.0
 
-    # Drawdown calculado sobre toda a curva composta,
-    # e não apenas pelo maior drawdown de cada fold.
+    # Drawdown calculado sobre toda a curva composta.
     max_drawdown = (
         _calculate_max_drawdown(combined_curve)
         * 100
@@ -923,7 +953,10 @@ def backtest_strategy(
         "profit_factor": round(profit_factor, 4),
         "equity_curve": combined_curve,
         "parameter_optimization": False
-    }def evaluate_strategies(candles, config=None):
+    }
+
+
+def evaluate_strategies(candles, config=None):
     config = _validate_config(config)
     data = _normalize_candles(candles)
 
