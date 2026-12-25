@@ -16,13 +16,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
-from adaptive_engine_530 import (
+from adaptive_engine_560 import (
     ENGINE_VERSION, EngineConfig, detect_regime,
     evaluate_strategies, adaptive_decision
 )
 
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.4.0"
+APP_VERSION = "5.6.0"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 
@@ -173,7 +173,7 @@ def get_usd_brl():
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AutoTraderIA/5.4.0"}
+                headers={"User-Agent": "AutoTraderIA/5.6.0"}
             )
 
             with urllib.request.urlopen(req, timeout=10) as response:
@@ -1073,7 +1073,7 @@ def ensure_live_armed():
 
     raise HTTPException(
         403,
-        "Execucao real desabilitada nesta compilacao 5.4.0."
+        "Execucao real desabilitada nesta compilacao 5.6.0."
     )
 
 
@@ -1137,10 +1137,10 @@ def home():
     <html>
     <head>
         <meta charset='utf-8'>
-        <title>AutoTrader IA 5.4.0</title>
+        <title>AutoTrader IA 5.6.0</title>
     </head>
     <body>
-        <h1>AutoTrader IA 5.4.0</h1>
+        <h1>AutoTrader IA 5.6.0</h1>
         <p>Backend operacional. Abra /app52 para o painel.</p>
     </body>
     </html>
@@ -1431,7 +1431,6 @@ def account(
         )
 
 
-# NOVO NA VERSAO 5.4.0
 # Diagnostico privado em somente leitura.
 # Nao cria, altera ou cancela ordens.
 
@@ -1530,7 +1529,7 @@ def live_arm(
 
     raise HTTPException(
         403,
-        "Modulo de ordens reais permanece bloqueado na versao 5.4.0."
+        "Modulo de ordens reais permanece bloqueado na versao 5.6.0."
     )
 
 
@@ -1623,7 +1622,7 @@ def backup(
         content=jsonable_encoder(data),
         headers={
             "Content-Disposition":
-            "attachment; filename=autotrader-v5-4-0-backup.json"
+            "attachment; filename=autotrader-v5-6-0-backup.json"
         }
     )
 
@@ -1739,19 +1738,23 @@ def adaptive_status():
                 limit=500
             )
 
+            config = EngineConfig(fee_rate=FEE_PERCENT)
+
             report = evaluate_strategies(
                 candles,
-                EngineConfig(fee_rate=FEE_PERCENT)
+                config
             )
 
             decision = adaptive_decision(
                 candles,
-                EngineConfig(fee_rate=FEE_PERCENT)
+                config
             )
+
+            regime = detect_regime(candles)
 
             row = {
                 "asset": asset,
-                "regime": detect_regime(candles),
+                "regime": regime,
                 "decision": decision,
                 "evaluation": report
             }
@@ -1763,7 +1766,7 @@ def adaptive_status():
                 VALUES(%s,%s,%s,%s,%s::jsonb)
             """, (
                 asset,
-                row["regime"].get("regime"),
+                regime.get("regime") if isinstance(regime, dict) else str(regime),
                 report.get("selected_strategy"),
                 bool(report.get("eligible")),
                 json.dumps(row, default=str)
