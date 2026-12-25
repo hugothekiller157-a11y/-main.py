@@ -1,4 +1,3 @@
-
 """
 AutoTrader IA 5.8.1 — Motor Adaptativo com auditoria.
 
@@ -461,6 +460,7 @@ def _calculate_max_drawdown(equity_curve):
 def _make_trade_record(
     position,
     exit_price,
+    exit_reference_price,
     exit_candle,
     exit_index,
     reason,
@@ -481,8 +481,19 @@ def _make_trade_record(
         "exit_index": exit_index,
         "entry_time": position["entry_time"],
         "exit_time": exit_candle.get("time"),
+
+        # Preços de referência antes do slippage.
+        "entry_reference_price": round(
+            position["entry_reference_price"], 12
+        ),
+        "exit_reference_price": round(
+            exit_reference_price, 12
+        ),
+
+        # Preços efetivos depois do slippage.
         "entry_price": round(position["entry_price"], 12),
         "exit_price": round(exit_price, 12),
+
         "capital": round(capital, 12),
         "entry_fee": round(position["entry_fee"], 12),
         "exit_fee": round(exit_fee, 12),
@@ -565,6 +576,7 @@ def backtest_strategy(
                     _make_trade_record(
                         position,
                         exit_price,
+                        exit_event["price"],
                         execution_candle,
                         execution_index,
                         exit_event["reason"],
@@ -598,6 +610,7 @@ def backtest_strategy(
                     _make_trade_record(
                         position,
                         exit_price,
+                        execution_candle["open"],
                         execution_candle,
                         execution_index,
                         "signal_exit",
@@ -630,6 +643,7 @@ def backtest_strategy(
                 quantity = available_cash / entry_price
 
                 position = {
+                    "entry_reference_price": execution_candle["open"],
                     "entry_price": entry_price,
                     "entry_index": execution_index,
                     "entry_time": execution_candle.get("time"),
@@ -666,6 +680,7 @@ def backtest_strategy(
             _make_trade_record(
                 position,
                 exit_price,
+                last_candle["close"],
                 last_candle,
                 last_index,
                 "end_of_test",
@@ -869,15 +884,51 @@ def _walk_forward_evaluation(candles, signals, config):
 
         all_returns.extend(fold_returns)
 
+        # Converte índices locais para índices absolutos
+        # do conjunto original de candles.
+        trade_audit = []
+
+        for trade in trades:
+            audited_trade = dict(trade)
+
+            audited_trade["entry_index"] = (
+                warmup_start + trade["entry_index"]
+            )
+
+            audited_trade["exit_index"] = (
+                warmup_start + trade["exit_index"]
+            )
+
+            trade_audit.append(audited_trade)
+
         folds.append({
             "fold": fold_index + 1,
             "start_index": begin,
             "end_index": end,
             "start_time": data[begin].get("time"),
             "end_time": data[end - 1].get("time"),
+
             "warmup_start_index": warmup_start,
+
             "execution_start_index": begin,
             "execution_end_index": end - 1,
+
+            "signal_start_index": max(0, begin - 1),
+            "last_signal_index": max(begin - 1, end - 2),
+
+            "execution_window": {
+                "warmup_start_index": warmup_start,
+
+                "first_signal_index": max(0, begin - 1),
+                "last_signal_index": max(begin - 1, end - 2),
+
+                "first_execution_index": begin,
+                "last_execution_index": end - 1,
+
+                "first_execution_time": data[begin].get("time"),
+                "last_execution_time": data[end - 1].get("time")
+            },
+
             "candles": end - begin,
             "total_trades": result["total_trades"],
             "win_rate": result["win_rate"],
@@ -885,6 +936,7 @@ def _walk_forward_evaluation(candles, signals, config):
             "max_drawdown_pct": fold_drawdown,
             "expectancy": result["expectancy"],
             "profit_factor": result["profit_factor"],
+
             "approved": (
                 result["total_trades"] > 0
                 and result["total_return_pct"] > 0
@@ -893,8 +945,9 @@ def _walk_forward_evaluation(candles, signals, config):
                 and result["expectancy"]
                     > config.min_expectancy
             ),
+
             # Auditoria individual das operações.
-            "trade_audit": trades
+            "trade_audit": trade_audit
         })
 
     total_trades = sum(
@@ -1030,30 +1083,40 @@ def evaluate_strategies(candles, config=None):
             "approved": walk_forward["approved"],
             "reason": walk_forward["reason"],
             "total_trades": walk_forward["total_trades"],
+
             "positive_folds": walk_forward.get(
                 "positive_folds", 0
             ),
+
             "folds_with_trades": walk_forward.get(
                 "folds_with_trades", 0
             ),
+
             "total_return_pct": walk_forward.get(
                 "total_return_pct", 0.0
             ),
+
             "max_drawdown_pct": walk_forward[
                 "max_drawdown_pct"
             ],
+
             "max_fold_drawdown_pct": walk_forward.get(
                 "max_fold_drawdown_pct", 0.0
             ),
+
             "expectancy": walk_forward["expectancy"],
             "profit_factor": walk_forward["profit_factor"],
+
             "drawdown_method": walk_forward.get(
                 "drawdown_method", "curva_composta"
             ),
+
             "folds": walk_forward["folds"],
+
             "equity_curve": walk_forward.get(
                 "equity_curve", [1.0]
             ),
+
             "parameter_optimization": False
         }
 
@@ -1079,24 +1142,30 @@ def evaluate_strategies(candles, config=None):
 
     return {
         "engine_version": ENGINE_VERSION,
+
         "approved": best_strategy is not None,
+
         "reason": (
             "estrategia_aprovada"
             if best_strategy
             else "nenhuma_estrategia_aprovada"
         ),
+
         "strategies": strategy_results,
         "best_strategy": best_strategy,
         "parameter_optimization": False,
+
         "validation": {
             "method": "walk_forward",
             "folds": config.walk_forward_folds,
             "minimum_trades": config.min_backtest_trades,
             "minimum_positive_folds": 2,
             "minimum_active_folds": 2,
+
             "maximum_drawdown_pct": (
                 config.max_drawdown_limit * 100
             ),
+
             "minimum_expectancy": config.min_expectancy
         }
     }
@@ -1166,11 +1235,13 @@ def adaptive_decision(candles, config=None):
     return {
         "engine_version": ENGINE_VERSION,
         "decision": decision,
+
         "reason": (
             "estrategia_validada"
             if decision != "NEUTRO"
             else "sem_sinal_atual"
         ),
+
         "regime": regime,
         "strategy": best_strategy,
         "confidence": round(confidence, 4),
