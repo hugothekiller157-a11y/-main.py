@@ -1,270 +1,815 @@
-"""
-AutoTrader IA 5.3.0 — motor adaptativo (módulo independente)
-Integração segura: este módulo NÃO envia ordens e NÃO altera carteiras.
-Entrada de candles: lista de dicts com open, high, low, close, volume.
-"""
+import os
+import json
+import asyncio
+import logging
+import urllib.request
+from datetime import datetime, timezone, timedelta
+from contextlib import asynccontextmanager
+from typing import Optional
 
-from __future__ import annotations
+import ccxt
+from psycopg_pool import ConnectionPool
+from psycopg.rows import dict_row
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel, Field
 
-from dataclasses import dataclass, asdict
-from statistics import mean, pstdev
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-import math
+from adaptive_engine_530 import (
+    ENGINE_VERSION, EngineConfig, detect_regime,
+    evaluate_strategies, adaptive_decision
+)
 
+APP_NAME = "AutoTrader IA"
+APP_VERSION = "5.3.0"
+QUOTE = "USD"
+ASSETS = ["BTC", "ETH", "ADA", "SOL"]
+TIMEFRAME = os.getenv("TIMEFRAME", "15m")
+INITIAL_CAPITAL_BRL = float(os.getenv("INITIAL_CAPITAL_BRL", "100"))
+FEE_PERCENT = float(os.getenv("FEE_PERCENT", "0.0026"))
+LIVE_FEE_ESTIMATE = float(os.getenv("LIVE_FEE_ESTIMATE", str(FEE_PERCENT)))
+LIVE_MAX_ORDER_USD = min(2.0, max(0.0, float(os.getenv("LIVE_MAX_ORDER_USD", "2"))))
+# Bloqueio deliberado: não habilitar ordens reais por configuração acidental.
+LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+APP_TOKEN = os.getenv("APP_TOKEN", "")
+KRAKEN_API_KEY = os.getenv("KRAKEN_API_KEY", "")
+KRAKEN_API_SECRET = os.getenv("KRAKEN_API_SECRET", "")
 
-ENGINE_VERSION = "5.3.0"
-MIN_CANDLES = 60
+RESERVE_PERCENT = 0.10
+ALLOCATION_PER_ASSET = 0.225
+STOP_LOSS_PERCENT = 0.02
+TAKE_PROFIT_PERCENT = 0.04
+COOLDOWN_MINUTES = 45
+SCAN_INTERVAL_SECONDS = 60
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s:%(name)s:%(message)s")
+logger = logging.getLogger(APP_NAME)
 
-@dataclass
-class EngineConfig:
-    fee_rate: float = 0.0026
-    slippage_rate: float = 0.0005
-    min_backtest_trades: int = 8
-    max_drawdown_limit: float = 0.12
-    min_expectancy: float = 0.0
-    stop_loss_pct: float = 0.02
-    take_profit_pct: float = 0.04
-    max_parameter_step: float = 0.10
-
-
-def _ema(values: Sequence[float], period: int) -> List[float]:
-    if not values:
-        return []
-    alpha = 2.0 / (period + 1.0)
-    out = [float(values[0])]
-    for value in values[1:]:
-        out.append(alpha * float(value) + (1.0 - alpha) * out[-1])
-    return out
-
-
-def _rsi(values: Sequence[float], period: int = 14) -> List[float]:
-    if len(values) < 2:
-        return [50.0] * len(values)
-    gains, losses = [], []
-    for i in range(1, len(values)):
-        delta = values[i] - values[i - 1]
-        gains.append(max(delta, 0.0))
-        losses.append(max(-delta, 0.0))
-    result = [50.0] * min(period, len(values))
-    avg_gain = mean(gains[:period]) if gains else 0.0
-    avg_loss = mean(losses[:period]) if losses else 0.0
-    for i in range(period, len(values)):
-        if i > period:
-            avg_gain = ((period - 1) * avg_gain + gains[i - 1]) / period
-            avg_loss = ((period - 1) * avg_loss + losses[i - 1]) / period
-        if avg_loss <= 1e-12:
-            result.append(100.0 if avg_gain > 0 else 50.0)
-        else:
-            rs = avg_gain / avg_loss
-            result.append(100.0 - 100.0 / (1.0 + rs))
-    return (result + [50.0] * len(values))[:len(values)]
+pool = None
+monitor_task = None
+monitor_running = False
+monitor_stop_event = asyncio.Event()
+simulation_scan_lock = asyncio.Lock()
+last_scan = None
+last_scan_result = []
+private_exchange = None
+public_exchange = ccxt.kraken({"enableRateLimit": True, "timeout": 20000})
 
 
-def _atr_pct(candles: Sequence[dict], period: int = 14) -> float:
-    if len(candles) < 2:
-        return 0.0
-    trs = []
-    for i in range(1, len(candles)):
-        c, prev = candles[i], candles[i - 1]
-        tr = max(
-            float(c["high"]) - float(c["low"]),
-            abs(float(c["high"]) - float(prev["close"])),
-            abs(float(c["low"]) - float(prev["close"])),
-        )
-        trs.append(tr)
-    sample = trs[-period:]
-    last = float(candles[-1]["close"])
-    return (mean(sample) / last) if sample and last > 0 else 0.0
+def now_utc():
+    return datetime.now(timezone.utc)
 
 
-def detect_regime(candles: Sequence[dict]) -> Dict[str, Any]:
-    """Classifica tendência, lateralidade ou volatilidade elevada."""
-    if len(candles) < MIN_CANDLES:
-        return {"regime": "dados_insuficientes", "confidence": 0.0,
-                "atr_pct": None, "trend_strength": None}
-    closes = [float(c["close"]) for c in candles]
-    e20, e50 = _ema(closes, 20), _ema(closes, 50)
-    atr = _atr_pct(candles)
-    base = closes[-20:]
-    volatility = pstdev(base) / mean(base) if mean(base) else 0.0
-    slope = (e20[-1] - e20[-10]) / e20[-10] if e20[-10] else 0.0
-    alignment = 1.0 if e20[-1] > e50[-1] else -1.0
-    strength = abs(slope) * 100.0
+def now_iso():
+    return now_utc().isoformat()
 
-    if atr >= 0.025 or volatility >= 0.035:
-        regime = "alta_volatilidade"
-        confidence = min(0.95, 0.55 + atr * 8 + volatility * 3)
-    elif abs(slope) >= 0.003 and alignment * slope > 0:
-        regime = "tendencia_alta" if slope > 0 else "tendencia_baixa"
-        confidence = min(0.95, 0.50 + strength * 8)
-    else:
-        regime = "lateral"
-        confidence = max(0.50, 1.0 - strength * 8)
+
+def as_float(value, default=0.0):
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def symbol_for(asset):
+    return f"{asset}/USD"
+
+
+def get_connection():
+    if pool is None:
+        raise RuntimeError("Banco Neon nao inicializado.")
+    return pool.connection()
+
+
+def db_execute(query, params=None, fetch=None):
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(query, params or ())
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return cur.rowcount
+
+
+def db_transaction(callback):
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor(row_factory=dict_row) as cur:
+                return callback(cur)
+
+
+def require_token(token):
+    if not APP_TOKEN:
+        raise HTTPException(503, "APP_TOKEN nao configurado no Render.")
+    if not token or token != APP_TOKEN:
+        raise HTTPException(401, "APP_TOKEN ausente ou invalido.")
+
+
+def private_client():
+    global private_exchange
+    if not KRAKEN_API_KEY or not KRAKEN_API_SECRET:
+        raise HTTPException(503, "Credenciais Kraken nao configuradas.")
+    if private_exchange is None:
+        private_exchange = ccxt.kraken({
+            "apiKey": KRAKEN_API_KEY, "secret": KRAKEN_API_SECRET,
+            "enableRateLimit": True, "timeout": 25000,
+            "options": {"adjustForTimeDifference": True}
+        })
+    return private_exchange
+
+
+def get_usd_brl():
+    configured = os.getenv("USD_BRL_RATE", "").strip()
+    if configured and as_float(configured) > 0:
+        return as_float(configured)
+    for url in (
+        "https://open.er-api.com/v6/latest/USD",
+        "https://api.frankfurter.app/latest?from=USD&to=BRL"
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "AutoTraderIA/5.3.0"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            rate = as_float(data.get("rates", {}).get("BRL"))
+            if rate > 0:
+                return rate
+        except Exception as exc:
+            logger.warning("Falha cotacao USD/BRL: %s", exc)
+    raise RuntimeError("Nao foi possivel obter USD/BRL para inicializar a carteira.")
+
+
+def wallet_row():
+    return db_execute("SELECT * FROM wallet WHERE id=1", fetch="one")
+
+
+def get_positions():
+    return db_execute("SELECT * FROM positions ORDER BY opened_at", fetch="all")
+
+
+def get_sim_position(asset):
+    return db_execute(
+        "SELECT * FROM positions WHERE asset=%s OR symbol=%s LIMIT 1",
+        (asset, symbol_for(asset)), "one"
+    )
+
+
+def get_live_position(asset):
+    return db_execute("SELECT * FROM live_positions WHERE asset=%s", (asset,), "one")
+
+
+def reconcile_simulated_history():
+    def op(cur):
+        cur.execute("""
+            SELECT id,asset,side,price,quantity,fee,pnl,gross_usd,fee_usd,net_usd,created_at
+            FROM trades WHERE UPPER(side) IN ('COMPRA','VENDA')
+            ORDER BY created_at ASC,id ASC FOR UPDATE
+        """)
+        trades = cur.fetchall()
+        cur.execute("SELECT trade_id FROM simulation_pnl_reconciliation")
+        already = {int(r["trade_id"]) for r in cur.fetchall()}
+        inventory, blocked, corrected = {}, set(), 0
+        for t in trades:
+            tid, asset, side = int(t["id"]), str(t["asset"] or "").upper(), str(t["side"]).upper()
+            qty = as_float(t["quantity"])
+            if not asset or qty <= 0:
+                continue
+            gross = as_float(t["gross_usd"]) or as_float(t["price"]) * qty
+            fee = as_float(t["fee_usd"] if t["fee_usd"] is not None else t["fee"])
+            if side == "COMPRA":
+                cost = as_float(t["net_usd"]) or gross + fee
+                inventory.setdefault(asset, []).append({"quantity": qty, "cost": cost})
+                continue
+            if asset in blocked:
+                continue
+            sale_net = as_float(t["net_usd"]) or gross - fee
+            lots, remaining, allocated, allocations = inventory.setdefault(asset, []), qty, 0.0, []
+            for lot in lots:
+                if remaining <= max(1e-12, qty * 1e-10):
+                    break
+                available = lot["quantity"]
+                if available <= 0:
+                    continue
+                used = min(remaining, available)
+                part = lot["cost"] * used / available
+                allocations.append((lot, used, part))
+                allocated += part
+                remaining -= used
+            if remaining > max(1e-10, qty * 1e-8):
+                blocked.add(asset)
+                logger.warning("FIFO nao reconciliado para venda %s (%s).", tid, asset)
+                continue
+            new_pnl = sale_net - allocated
+            for lot, used, part in allocations:
+                lot["quantity"] = max(0.0, lot["quantity"] - used)
+                lot["cost"] = max(0.0, lot["cost"] - part)
+            if tid in already:
+                continue
+            stamp = now_iso()
+            cur.execute("""
+                UPDATE trades SET legacy_pnl=COALESCE(legacy_pnl,pnl),pnl=%s,pnl_reconciled_at=%s
+                WHERE id=%s
+            """, (new_pnl, stamp, tid))
+            cur.execute("""
+                INSERT INTO simulation_pnl_reconciliation
+                (trade_id,old_pnl,corrected_pnl,allocated_cost_usd,sale_net_usd,reconciled_at)
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(trade_id) DO NOTHING
+            """, (tid, as_float(t["pnl"]), new_pnl, allocated, sale_net, stamp))
+            corrected += 1
+        return corrected
+    count = db_transaction(op)
+    logger.info("Reconciliacao FIFO concluida: %s venda(s) corrigida(s).", count)
+
+
+def initialize_database():
+    global pool
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL nao configurada.")
+    pool = ConnectionPool(
+        conninfo=DATABASE_URL, min_size=1, max_size=6,
+        kwargs={"row_factory": dict_row}, open=True
+    )
+    statements = [
+        """CREATE TABLE IF NOT EXISTS wallet (
+            id INTEGER PRIMARY KEY,currency TEXT DEFAULT 'USD',initial_capital_brl NUMERIC,
+            usd_brl_rate_at_start NUMERIC,initial_capital_usd NUMERIC,cash_usd NUMERIC,
+            created_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS positions (
+            id BIGSERIAL PRIMARY KEY,asset TEXT NOT NULL,symbol TEXT NOT NULL,
+            quantity DOUBLE PRECISION NOT NULL,entry_price DOUBLE PRECISION NOT NULL,
+            stop_price DOUBLE PRECISION NOT NULL,take_price DOUBLE PRECISION NOT NULL,
+            invested DOUBLE PRECISION NOT NULL,cost_usd DOUBLE PRECISION,opened_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS trades (
+            id BIGSERIAL PRIMARY KEY,asset TEXT NOT NULL,symbol TEXT,side TEXT NOT NULL,
+            price DOUBLE PRECISION NOT NULL,quantity DOUBLE PRECISION NOT NULL,
+            fee DOUBLE PRECISION NOT NULL,pnl DOUBLE PRECISION NOT NULL,
+            gross_usd DOUBLE PRECISION,fee_usd DOUBLE PRECISION,net_usd DOUBLE PRECISION,
+            reason TEXT NOT NULL,created_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS simulation_pnl_reconciliation (
+            trade_id BIGINT PRIMARY KEY,old_pnl DOUBLE PRECISION,corrected_pnl DOUBLE PRECISION NOT NULL,
+            allocated_cost_usd DOUBLE PRECISION NOT NULL,sale_net_usd DOUBLE PRECISION NOT NULL,
+            reconciled_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS cooldowns (
+            asset TEXT NOT NULL,symbol TEXT,until_at TEXT NOT NULL,reason TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS live_positions (
+            asset TEXT PRIMARY KEY,symbol TEXT NOT NULL,quantity DOUBLE PRECISION NOT NULL,
+            entry_price DOUBLE PRECISION NOT NULL,cost_usd DOUBLE PRECISION NOT NULL,
+            stop_price DOUBLE PRECISION NOT NULL,take_price DOUBLE PRECISION NOT NULL,
+            opened_at TEXT NOT NULL,updated_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS live_orders (
+            id BIGSERIAL PRIMARY KEY,exchange_order_id TEXT UNIQUE,asset TEXT NOT NULL,
+            symbol TEXT NOT NULL,side TEXT NOT NULL,order_type TEXT NOT NULL,status TEXT NOT NULL,
+            requested_usd DOUBLE PRECISION,requested_quantity DOUBLE PRECISION,
+            filled_quantity DOUBLE PRECISION DEFAULT 0,average_price DOUBLE PRECISION,
+            cost_usd DOUBLE PRECISION,fee_usd DOUBLE PRECISION,reason TEXT,raw_json JSONB,
+            created_at TEXT NOT NULL,updated_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS live_trades (
+            id BIGSERIAL PRIMARY KEY,exchange_order_id TEXT,asset TEXT NOT NULL,symbol TEXT NOT NULL,
+            side TEXT NOT NULL,quantity DOUBLE PRECISION NOT NULL,price DOUBLE PRECISION NOT NULL,
+            gross_usd DOUBLE PRECISION NOT NULL,fee_usd DOUBLE PRECISION NOT NULL,
+            net_usd DOUBLE PRECISION NOT NULL,realized_pnl_usd DOUBLE PRECISION,
+            reason TEXT NOT NULL,created_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS live_control (
+            id INTEGER PRIMARY KEY CHECK(id=1),armed BOOLEAN NOT NULL DEFAULT FALSE,
+            emergency_stop BOOLEAN NOT NULL DEFAULT TRUE,updated_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS adaptive_strategy_runs (
+            id BIGSERIAL PRIMARY KEY,asset TEXT NOT NULL,regime TEXT,selected_strategy TEXT,
+            eligible BOOLEAN NOT NULL,report JSONB NOT NULL,created_at TIMESTAMPTZ DEFAULT NOW())"""
+    ]
+    for sql in statements:
+        db_execute(sql)
+    migrations = [
+        ("positions", "id", "BIGSERIAL"), ("positions", "cost_usd", "DOUBLE PRECISION"),
+        ("trades", "symbol", "TEXT"), ("trades", "gross_usd", "DOUBLE PRECISION"),
+        ("trades", "fee_usd", "DOUBLE PRECISION"), ("trades", "net_usd", "DOUBLE PRECISION"),
+        ("trades", "legacy_pnl", "DOUBLE PRECISION"), ("trades", "pnl_reconciled_at", "TEXT"),
+        ("cooldowns", "symbol", "TEXT")
+    ]
+    for table, col, typ in migrations:
+        db_execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {typ}")
+    for sql in [
+        "UPDATE positions SET cost_usd=invested WHERE cost_usd IS NULL",
+        "UPDATE positions SET symbol=asset || '/USD' WHERE symbol IS NULL AND asset IS NOT NULL",
+        "UPDATE trades SET symbol=asset || '/USD' WHERE symbol IS NULL AND asset IS NOT NULL",
+        "UPDATE trades SET gross_usd=price*quantity WHERE gross_usd IS NULL",
+        "UPDATE trades SET fee_usd=fee WHERE fee_usd IS NULL",
+        """UPDATE trades SET net_usd=CASE WHEN UPPER(side)='COMPRA'
+           THEN gross_usd+fee_usd ELSE gross_usd-fee_usd END WHERE net_usd IS NULL""",
+        "UPDATE cooldowns SET symbol=asset || '/USD' WHERE symbol IS NULL AND asset IS NOT NULL"
+    ]:
+        db_execute(sql)
+    db_execute("""
+        INSERT INTO live_control(id,armed,emergency_stop,updated_at)
+        VALUES(1,FALSE,TRUE,%s) ON CONFLICT(id) DO NOTHING
+    """, (now_iso(),))
+    if not wallet_row():
+        rate = get_usd_brl()
+        initial = INITIAL_CAPITAL_BRL / rate
+        db_execute("""
+            INSERT INTO wallet(id,currency,initial_capital_brl,usd_brl_rate_at_start,initial_capital_usd,cash_usd)
+            VALUES(1,'USD',%s,%s,%s,%s)
+        """, (INITIAL_CAPITAL_BRL, rate, initial, initial))
+    reconcile_simulated_history()
+    logger.info("Neon conectado; estruturas aditivas; ledger real separado.")
+
+
+def calculate_ema(values, period):
+    if len(values) < period:
+        return None
+    mult = 2 / (period + 1)
+    ema = sum(values[:period]) / period
+    for value in values[period:]:
+        ema = value * mult + ema * (1 - mult)
+    return ema
+
+
+def calculate_rsi(values, period=14):
+    if len(values) <= period:
+        return None
+    changes = [values[i] - values[i-1] for i in range(1, len(values))]
+    gains = [max(x, 0) for x in changes]
+    losses = [abs(min(x, 0)) for x in changes]
+    ag, al = sum(gains[:period]) / period, sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+
+
+def fetch_closed_candles(asset, timeframe=None, limit=230):
+    rows = public_exchange.fetch_ohlcv(symbol_for(asset), timeframe=timeframe or TIMEFRAME, limit=limit)
+    if len(rows) > 1:
+        rows = rows[:-1]
+    return [{"timestamp": int(c[0]), "open": float(c[1]), "high": float(c[2]),
+             "low": float(c[3]), "close": float(c[4]), "volume": float(c[5])} for c in rows]
+
+
+def analyze_market(asset):
+    candles = fetch_closed_candles(asset, limit=230)
+    if len(candles) < 201:
+        raise RuntimeError("Historico insuficiente para indicadores.")
+    closes = [c["close"] for c in candles]
+    price = closes[-1]
+    ema9, ema21, ema200 = calculate_ema(closes, 9), calculate_ema(closes, 21), calculate_ema(closes, 200)
+    rsi = calculate_rsi(closes, 14)
+    signal = "NEUTRO"
+    if all(x is not None for x in (ema9, ema21, ema200, rsi)):
+        if ema9 > ema21 and price > ema200 and 40 <= rsi <= 68:
+            signal = "COMPRA"
+        elif ema9 < ema21 or price < ema200 or rsi >= 75:
+            signal = "VENDA"
+    adaptive = adaptive_decision(candles, EngineConfig(fee_rate=FEE_PERCENT))
+    # 5.3 usa o motor adaptativo somente quando houver validacao suficiente.
+    if adaptive.get("report", {}).get("eligible"):
+        signal = adaptive["action"]
     return {
-        "regime": regime,
-        "confidence": round(confidence, 4),
-        "atr_pct": round(atr, 6),
-        "trend_strength": round(strength, 4),
-        "ema20": round(e20[-1], 8),
-        "ema50": round(e50[-1], 8),
-    }
-
-
-def generate_strategy_signals(candles: Sequence[dict]) -> Dict[str, List[int]]:
-    """
-    Sinais por candle: 1 compra, -1 venda, 0 neutro.
-    Indicadores usam apenas dados até o candle avaliado.
-    """
-    closes = [float(c["close"]) for c in candles]
-    if len(closes) < MIN_CANDLES:
-        return {"trend": [], "mean_reversion": [], "breakout": []}
-    e9, e21, e50 = _ema(closes, 9), _ema(closes, 21), _ema(closes, 50)
-    rsi = _rsi(closes, 14)
-    trend, revert, breakout = [], [], []
-    for i in range(len(closes)):
-        if i < 50:
-            trend.append(0); revert.append(0); breakout.append(0)
-            continue
-        trend.append(1 if e9[i] > e21[i] and closes[i] > e50[i]
-                     else (-1 if e9[i] < e21[i] and closes[i] < e50[i] else 0))
-        revert.append(1 if rsi[i] <= 28 else (-1 if rsi[i] >= 72 else 0))
-        lookback = closes[max(0, i - 20):i]
-        high = max(lookback) if lookback else closes[i]
-        low = min(lookback) if lookback else closes[i]
-        breakout.append(1 if closes[i] > high else (-1 if closes[i] < low else 0))
-    return {"trend": trend, "mean_reversion": revert, "breakout": breakout}
-
-
-def backtest_strategy(
-    candles: Sequence[dict],
-    signals: Sequence[int],
-    config: Optional[EngineConfig] = None,
-    start_index: int = 50,
-) -> Dict[str, Any]:
-    """
-    Simulação long-only, uma posição por vez, execução no close seguinte.
-    Taxa e slippage são cobrados na entrada e saída. Sem alavancagem.
-    """
-    cfg = config or EngineConfig()
-    if len(candles) != len(signals) or len(candles) < start_index + 3:
-        return {"valid": False, "reason": "dados_insuficientes"}
-    cash, qty, entry = 1.0, 0.0, 0.0
-    invested = 0.0
-    equity_curve = []
-    trade_returns = []
-    entry_cost = cfg.fee_rate + cfg.slippage_rate
-    for i in range(start_index, len(candles) - 1):
-        price = float(candles[i + 1]["open"])
-        if price <= 0:
-            continue
-        if qty > 0:
-            pnl_pct = (price - entry) / entry
-            exit_signal = signals[i] < 0 or pnl_pct <= -cfg.stop_loss_pct or pnl_pct >= cfg.take_profit_pct
-            if exit_signal:
-                proceeds = qty * price * (1.0 - entry_cost)
-                trade_returns.append((proceeds / invested) - 1.0 if invested > 0 else pnl_pct - 2 * entry_cost)
-                cash += proceeds
-                qty, entry, invested = 0.0, 0.0, 0.0
-        elif signals[i] > 0 and cash > 0:
-            spend = cash
-            qty = spend * (1.0 - entry_cost) / price
-            entry = price * (1.0 + cfg.slippage_rate)
-            invested = spend
-            cash = 0.0
-        mark = cash + qty * float(candles[i + 1]["close"])
-        equity_curve.append(mark)
-    if qty > 0:
-        final_price = float(candles[-1]["close"])
-        cash += qty * final_price * (1.0 - entry_cost)
-        trade_returns.append((cash / invested) - 1.0 if invested > 0 else 0.0)
-        qty = 0.0
-    final_equity = cash
-    peak, max_dd = 1.0, 0.0
-    for value in equity_curve + [final_equity]:
-        peak = max(peak, value)
-        if peak > 0:
-            max_dd = max(max_dd, (peak - value) / peak)
-    wins = [x for x in trade_returns if x > 0]
-    losses = [x for x in trade_returns if x <= 0]
-    gross_profit = sum(wins)
-    gross_loss = abs(sum(losses))
-    return {
-        "valid": True,
-        "trades": len(trade_returns),
-        "return_pct": round((final_equity - 1.0) * 100, 4),
-        "max_drawdown_pct": round(max_dd * 100, 4),
-        "win_rate_pct": round(100 * len(wins) / len(trade_returns), 2) if trade_returns else 0.0,
-        "profit_factor": round(gross_profit / gross_loss, 4) if gross_loss > 0 else None,
-        "expectancy_pct": round(100 * mean(trade_returns), 4) if trade_returns else None,
-    }
-
-
-def evaluate_strategies(
-    candles: Sequence[dict],
-    config: Optional[EngineConfig] = None,
-) -> Dict[str, Any]:
-    """
-    Walk-forward simples: usa bloco inicial para aquecimento e avalia somente
-    o bloco final. Não escolhe estratégia se amostra/risco não passarem.
-    """
-    cfg = config or EngineConfig()
-    if len(candles) < 180:
-        return {"engine_version": ENGINE_VERSION, "eligible": False,
-                "reason": "necessario_minimo_180_candles"}
-    split = int(len(candles) * 0.65)
-    test = candles[split:]
-    all_signals = generate_strategy_signals(candles)
-    reports = {}
-    for name, signals in all_signals.items():
-        test_signals = signals[split:]
-        reports[name] = backtest_strategy(test, test_signals, cfg, start_index=0)
-    eligible = []
-    for name, report in reports.items():
-        if (report.get("valid") and report.get("trades", 0) >= cfg.min_backtest_trades
-                and report.get("max_drawdown_pct", 100) / 100 <= cfg.max_drawdown_limit
-                and (report.get("expectancy_pct") or -1) > cfg.min_expectancy * 100):
-            eligible.append((name, report))
-    eligible.sort(key=lambda item: (
-        item[1].get("expectancy_pct", -999),
-        -(item[1].get("max_drawdown_pct", 999))
-    ), reverse=True)
-    selected = eligible[0][0] if eligible else "sem_estrategia_validada"
-    return {
-        "engine_version": ENGINE_VERSION,
-        "eligible": bool(eligible),
-        "selected_strategy": selected,
-        "regime": detect_regime(candles),
-        "reports": reports,
-        "validation": {
-            "test_fraction": 0.35,
-            "minimum_trades": cfg.min_backtest_trades,
-            "maximum_drawdown_pct": cfg.max_drawdown_limit * 100,
-            "fees_included": True,
-            "slippage_included": True,
-        },
-        "warning": "Backtest historico nao garante resultado futuro. Use somente em simulacao.",
-    }
-
-
-def adaptive_decision(candles: Sequence[dict], config: Optional[EngineConfig] = None) -> Dict[str, Any]:
-    """Decisão conservadora: sem validação suficiente, não autoriza entrada."""
-    report = evaluate_strategies(candles, config)
-    if not report.get("eligible"):
-        return {
+        "asset": asset, "symbol": symbol_for(asset), "price": price,
+        "ema9": ema9, "ema21": ema21, "ema200": ema200, "rsi": rsi,
+        "signal": signal, "adaptive": {
             "engine_version": ENGINE_VERSION,
-            "action": "NEUTRO",
-            "reason": report.get("reason", "nenhuma_estrategia_aprovada"),
-            "report": report,
-        }
-    strategy = report["selected_strategy"]
-    signals = generate_strategy_signals(candles).get(strategy, [])
-    signal = signals[-1] if signals else 0
-    action = "COMPRA" if signal > 0 else ("VENDA" if signal < 0 else "NEUTRO")
-    return {
-        "engine_version": ENGINE_VERSION,
-        "action": action,
-        "strategy": strategy,
-        "regime": report["regime"]["regime"],
-        "report": report,
+            "action": adaptive.get("action"),
+            "strategy": adaptive.get("strategy"),
+            "regime": adaptive.get("regime") or adaptive.get("report", {}).get("regime", {}).get("regime"),
+            "eligible": adaptive.get("report", {}).get("eligible", False),
+            "reason": adaptive.get("reason")
+        }, "time": now_iso()
     }
+
+
+def cooldown_active(asset):
+    row = db_execute("SELECT until_at FROM cooldowns WHERE asset=%s OR symbol=%s LIMIT 1",
+                     (asset, symbol_for(asset)), "one")
+    if not row:
+        return False
+    try:
+        until = datetime.fromisoformat(str(row["until_at"]).replace("Z", "+00:00"))
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return now_utc() < until
+    except Exception:
+        logger.warning("Cooldown invalido para %s", asset)
+        return False
+
+
+def simulate_buy(asset, price):
+    wallet = wallet_row()
+    if get_sim_position(asset):
+        return {"status": "ignored", "reason": "Posicao ja aberta."}
+    if cooldown_active(asset):
+        return {"status": "ignored", "reason": "Ativo em cooldown."}
+    initial, cash = as_float(wallet["initial_capital_usd"]), as_float(wallet["cash_usd"])
+    spend = min(max(0, cash - initial * RESERVE_PERCENT), initial * ALLOCATION_PER_ASSET)
+    fee, gross = spend * FEE_PERCENT, spend * (1 - FEE_PERCENT)
+    if spend <= 0 or gross <= 0 or price <= 0:
+        return {"status": "ignored", "reason": "Saldo insuficiente ou preco invalido."}
+    qty, stop, take = gross / price, price * (1 - STOP_LOSS_PERCENT), price * (1 + TAKE_PROFIT_PERCENT)
+    def op(cur):
+        cur.execute("""INSERT INTO positions(asset,symbol,quantity,entry_price,stop_price,take_price,invested,cost_usd,opened_at)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (asset, symbol_for(asset), qty, price, stop, take, spend, spend, now_iso()))
+        cur.execute("UPDATE wallet SET cash_usd=cash_usd-%s WHERE id=1", (spend,))
+        cur.execute("""INSERT INTO trades(asset,symbol,side,price,quantity,fee,pnl,gross_usd,fee_usd,net_usd,reason,created_at)
+                       VALUES(%s,%s,'COMPRA',%s,%s,%s,0,%s,%s,%s,'SINAL_COMPRA',%s)""",
+                    (asset, symbol_for(asset), price, qty, fee, gross, fee, spend, now_iso()))
+        cur.execute("DELETE FROM cooldowns WHERE asset=%s OR symbol=%s", (asset, symbol_for(asset)))
+    db_transaction(op)
+    return {"status": "success", "side": "COMPRA_SIMULADA", "symbol": symbol_for(asset),
+            "quantity": qty, "gross_usd": gross, "fee_usd": fee, "total_cost_usd": spend,
+            "realized_pnl_usd": 0.0}
+
+
+def simulate_sell(asset, price, reason):
+    pos = get_sim_position(asset)
+    if not pos:
+        return {"status": "ignored", "reason": "Posicao nao encontrada."}
+    qty, gross = as_float(pos["quantity"]), as_float(pos["quantity"]) * price
+    fee, net = gross * FEE_PERCENT, gross * (1 - FEE_PERCENT)
+    cost, pnl = as_float(pos.get("cost_usd") or pos.get("invested")), net - as_float(pos.get("cost_usd") or pos.get("invested"))
+    def op(cur):
+        cur.execute("UPDATE wallet SET cash_usd=cash_usd+%s WHERE id=1", (net,))
+        cur.execute("DELETE FROM positions WHERE asset=%s OR symbol=%s", (asset, symbol_for(asset)))
+        cur.execute("""INSERT INTO trades(asset,symbol,side,price,quantity,fee,pnl,gross_usd,fee_usd,net_usd,reason,created_at)
+                       VALUES(%s,%s,'VENDA',%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (asset, symbol_for(asset), price, qty, fee, pnl, gross, fee, net, reason, now_iso()))
+        if reason == "STOP LOSS":
+            until = (now_utc() + timedelta(minutes=COOLDOWN_MINUTES)).isoformat()
+            cur.execute("DELETE FROM cooldowns WHERE asset=%s OR symbol=%s", (asset, symbol_for(asset)))
+            cur.execute("INSERT INTO cooldowns(asset,symbol,until_at,reason) VALUES(%s,%s,%s,%s)",
+                        (asset, symbol_for(asset), until, reason))
+    db_transaction(op)
+    return {"status": "success", "side": "VENDA_SIMULADA", "symbol": symbol_for(asset),
+            "net_usd": net, "realized_pnl_usd": pnl, "reason": reason}
+
+
+def process_sim_signal(result):
+    asset, price, signal = result["asset"], as_float(result["price"]), result["signal"]
+    pos = get_sim_position(asset)
+    if pos:
+        entry = as_float(pos["entry_price"])
+        change = (price - entry) / entry if entry else 0
+        if change <= -STOP_LOSS_PERCENT:
+            return simulate_sell(asset, price, "STOP LOSS")
+        if change >= TAKE_PROFIT_PERCENT:
+            return simulate_sell(asset, price, "TAKE PROFIT")
+        if signal == "VENDA":
+            return simulate_sell(asset, price, "SINAL_VENDA")
+        return {"status": "holding", "symbol": symbol_for(asset), "change_percent": change * 100}
+    if signal == "COMPRA":
+        return simulate_buy(asset, price)
+    return {"status": "waiting", "signal": signal}
+
+
+def scan_simulation():
+    global last_scan, last_scan_result
+    results = []
+    for asset in ASSETS:
+        try:
+            item = analyze_market(asset)
+            item["operation"] = process_sim_signal(item)
+            results.append(item)
+        except Exception as exc:
+            logger.exception("Erro simulacao %s", asset)
+            results.append({"asset": asset, "symbol": symbol_for(asset), "signal": "ERRO",
+                            "error": str(exc), "time": now_iso()})
+    last_scan, last_scan_result = now_iso(), results
+    return results
+
+
+async def run_simulation_scan(source="manual"):
+    async with simulation_scan_lock:
+        logger.info("Ciclo de simulacao iniciado. origem=%s", source)
+        results = await asyncio.to_thread(scan_simulation)
+        errors = sum(1 for item in results if item.get("signal") == "ERRO")
+        logger.info("Ciclo concluido. origem=%s ativos=%s erros=%s last_scan=%s",
+                    source, len(results), errors, last_scan)
+        return results
+
+
+async def simulation_monitor():
+    global monitor_running
+    logger.info("Monitor de simulacao iniciado.")
+    try:
+        while not monitor_stop_event.is_set():
+            try:
+                await run_simulation_scan("automatico")
+            except Exception:
+                logger.exception("Erro no monitor; nova tentativa no proximo ciclo.")
+            try:
+                await asyncio.wait_for(monitor_stop_event.wait(), timeout=SCAN_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+    except asyncio.CancelledError:
+        raise
+    finally:
+        monitor_running = False
+        logger.info("Monitor finalizado.")
+
+
+def read_live_control():
+    return db_execute("SELECT * FROM live_control WHERE id=1", fetch="one") or {
+        "armed": False, "emergency_stop": True
+    }
+
+
+def set_live_control(armed, emergency):
+    db_execute("UPDATE live_control SET armed=%s,emergency_stop=%s,updated_at=%s WHERE id=1",
+               (armed, emergency, now_iso()))
+
+
+def ensure_live_armed():
+    ctl = read_live_control()
+    if not LIVE_TRADING_ENABLED:
+        raise HTTPException(403, "LIVE_TRADING_ENABLED=false; ordens reais bloqueadas.")
+    if not ctl["armed"] or ctl["emergency_stop"]:
+        raise HTTPException(403, "Modulo real desarmado ou parada de emergencia ativa.")
+    raise HTTPException(403, "Execucao real desabilitada nesta compilacao 5.3.0.")
+
+
+def free_balance(balance, currency):
+    return as_float((balance.get("free") or {}).get(currency))
+
+
+def execute_live_order(*args, **kwargs):
+    ensure_live_armed()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global monitor_running
+    initialize_database()
+    try:
+        yield
+    finally:
+        monitor_stop_event.set()
+        monitor_running = False
+        if monitor_task and not monitor_task.done():
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except asyncio.CancelledError:
+                pass
+        if pool:
+            pool.close()
+
+
+app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
+
+
+class LiveOrderRequest(BaseModel):
+    asset: str
+    side: str
+    amount_usd: Optional[float] = Field(default=2, gt=0, le=2)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """<!doctype html><html><head><meta charset='utf-8'><title>AutoTrader IA 5.3.0</title></head>
+    <body><h1>AutoTrader IA 5.3.0</h1><p>Backend operacional. Abra /app52 para o painel.</p></body></html>"""
+
+
+@app.get("/api/health")
+def health():
+    wallet = wallet_row()
+    return {"status": "online", "app": APP_NAME, "version": APP_VERSION,
+            "database": "connected" if wallet else "connected_wallet_missing",
+            "live_trading_env_enabled": LIVE_TRADING_ENABLED, "time": now_iso()}
+
+
+@app.get("/api/status")
+def status():
+    ctl = read_live_control()
+    return {"app": APP_NAME, "version": APP_VERSION, "exchange": "Kraken",
+            "market_type": "Spot", "quote_currency": QUOTE, "assets": ASSETS,
+            "timeframe": TIMEFRAME, "simulation_running": monitor_running,
+            "simulation_enabled": True, "live_trading_env_enabled": LIVE_TRADING_ENABLED,
+            "live_armed": bool(ctl["armed"]), "emergency_stop": bool(ctl["emergency_stop"]),
+            "live_max_order_usd": LIVE_MAX_ORDER_USD, "orders_enabled": False,
+            "last_scan": last_scan, "app_token_configured": bool(APP_TOKEN),
+            "adaptive_engine_version": ENGINE_VERSION}
+
+
+@app.get("/api/markets")
+def markets():
+    if last_scan_result:
+        return last_scan_result
+    return [analyze_market(a) for a in ASSETS]
+
+
+@app.post("/api/scan")
+async def scan(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    results = await run_simulation_scan("manual")
+    return {"status": "success", "count": len(results), "results": results, "time": last_scan}
+
+
+@app.post("/api/start")
+async def start(x_app_token: Optional[str] = Header(default=None)):
+    global monitor_running, monitor_task
+    require_token(x_app_token)
+    if monitor_task and not monitor_task.done():
+        monitor_running = True
+        return {"status": "already_running", "mode": "simulation_only", "live_orders": False}
+    monitor_stop_event.clear()
+    monitor_running = True
+    monitor_task = asyncio.create_task(simulation_monitor(), name="autotrader-simulation-monitor")
+    return {"status": "started", "mode": "simulation_only", "live_orders": False}
+
+
+@app.post("/api/stop")
+async def stop(x_app_token: Optional[str] = Header(default=None)):
+    global monitor_running
+    require_token(x_app_token)
+    monitor_running = False
+    monitor_stop_event.set()
+    if monitor_task and not monitor_task.done():
+        await monitor_task
+    return {"status": "stopped", "live_orders_affected": False}
+
+
+@app.get("/api/simulation")
+def simulation():
+    wallet = wallet_row()
+    if not wallet:
+        raise HTTPException(503, "Carteira simulada nao inicializada.")
+    cash, initial, gross_total, fee_total = as_float(wallet["cash_usd"]), as_float(wallet["initial_capital_usd"]), 0.0, 0.0
+    details, errors = [], []
+    for p in get_positions():
+        sym, qty = p.get("symbol") or symbol_for(p["asset"]), as_float(p["quantity"])
+        cost = as_float(p.get("cost_usd") or p.get("invested"))
+        try:
+            price = as_float(public_exchange.fetch_ticker(sym).get("last"))
+            if price <= 0:
+                raise RuntimeError("Preco invalido")
+            gross, fee = qty * price, qty * price * FEE_PERCENT
+            gross_total += gross
+            fee_total += fee
+            details.append({"asset": p["asset"], "symbol": sym, "quantity": qty,
+                            "entry_price": as_float(p["entry_price"]), "cost_usd": cost,
+                            "current_price": price, "gross_usd": gross,
+                            "estimated_sell_fee_usd": fee, "net_usd": gross-fee})
+        except Exception as exc:
+            errors.append(f"{sym}: {exc}")
+            details.append({"asset": p["asset"], "symbol": sym, "quantity": qty,
+                            "cost_usd": cost, "valuation_error": str(exc)})
+    complete = not errors
+    equity = cash + gross_total - fee_total if complete else None
+    profit = equity - initial if complete else None
+    return {"currency": QUOTE, "initial_capital_brl": as_float(wallet.get("initial_capital_brl")),
+            "usd_brl_rate_at_start": as_float(wallet.get("usd_brl_rate_at_start")),
+            "initial_capital_usd": initial, "cash_usd": cash,
+            "gross_positions_usd": gross_total, "estimated_sell_fees_usd": fee_total,
+            "equity_usd": equity, "profit_usd": profit,
+            "profit_percent": profit / initial * 100 if complete and initial else None,
+            "valuation_complete": complete, "valuation_errors": errors,
+            "positions": details, "time": now_iso()}
+
+
+@app.get("/api/history")
+def history():
+    return jsonable_encoder({
+        "trades": db_execute("""SELECT *,CASE WHEN UPPER(side)='COMPRA' THEN 0.0 ELSE pnl END
+                                AS realized_pnl_usd FROM trades ORDER BY id DESC LIMIT 100""", fetch="all"),
+        "positions": get_positions(),
+        "live_trades": db_execute("SELECT * FROM live_trades ORDER BY id DESC LIMIT 100", fetch="all"),
+        "live_positions": db_execute("SELECT * FROM live_positions ORDER BY asset", fetch="all"),
+        "live_orders": db_execute("SELECT * FROM live_orders ORDER BY id DESC LIMIT 100", fetch="all")
+    })
+
+
+@app.get("/api/account")
+def account(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    try:
+        bal = private_client().fetch_balance()
+        return {"exchange": "Kraken", "mode": "read_only",
+                "free_balances": bal.get("free", {}), "total_balances": bal.get("total", {}),
+                "time": now_iso()}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Falha ao consultar Kraken: {exc}")
+
+
+@app.get("/api/live/status")
+def live_status(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    ctl = read_live_control()
+    return {"environment_enabled": LIVE_TRADING_ENABLED, "armed": ctl["armed"],
+            "emergency_stop": ctl["emergency_stop"], "max_order_usd": LIVE_MAX_ORDER_USD,
+            "orders_enabled": False,
+            "positions": db_execute("SELECT * FROM live_positions ORDER BY asset", fetch="all"),
+            "recent_orders": db_execute("SELECT * FROM live_orders ORDER BY id DESC LIMIT 20", fetch="all")}
+
+
+@app.post("/api/live/arm")
+def live_arm(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    raise HTTPException(403, "Modulo de ordens reais permanece bloqueado na versao 5.3.0.")
+
+
+@app.post("/api/live/disarm")
+def live_disarm(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    set_live_control(False, True)
+    return {"status": "disarmed", "emergency_stop": True}
+
+
+@app.post("/api/live/emergency-stop")
+def emergency_stop(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    set_live_control(False, True)
+    return {"status": "emergency_stop_active", "new_orders_blocked": True}
+
+
+@app.post("/api/live/order")
+def live_order(request: LiveOrderRequest, x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    raise HTTPException(403, "Ordens reais bloqueadas nesta versao. Use a simulacao.")
+
+
+@app.get("/api/backup")
+def backup(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    data = {
+        "app": APP_NAME, "version": APP_VERSION, "wallet": wallet_row(),
+        "positions": db_execute("SELECT * FROM positions ORDER BY opened_at", fetch="all"),
+        "trades": db_execute("SELECT * FROM trades ORDER BY id", fetch="all"),
+        "cooldowns": db_execute("SELECT * FROM cooldowns", fetch="all"),
+        "live_positions": db_execute("SELECT * FROM live_positions", fetch="all"),
+        "live_orders": db_execute("SELECT * FROM live_orders ORDER BY id", fetch="all"),
+        "live_trades": db_execute("SELECT * FROM live_trades ORDER BY id", fetch="all"),
+        "backup_time": now_iso()
+    }
+    return JSONResponse(content=jsonable_encoder(data),
+                        headers={"Content-Disposition": "attachment; filename=autotrader-v5-3-0-backup.json"})
+
+
+@app.post("/api/reset-simulation")
+def reset_simulation(x_app_token: Optional[str] = Header(default=None)):
+    require_token(x_app_token)
+    raise HTTPException(403, "Reset desativado para proteger carteira e historico.")
+
+
+@app.post("/api/order")
+def old_order():
+    raise HTTPException(403, "Rota antiga bloqueada.")
+
+
+@app.get("/app52", response_class=HTMLResponse)
+def home_v52():
+    path = os.path.join(os.path.dirname(__file__), "dashboard_v52.html")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return HTMLResponse(f.read())
+    except OSError:
+        raise HTTPException(500, "Painel dashboard_v52.html nao encontrado.")
+
+
+@app.get("/api/candles/{asset}")
+def get_candles(asset: str, timeframe: str = "15m", limit: int = 200):
+    asset = asset.upper().strip()
+    allowed = ["5m", "15m", "1h", "4h", "1d"]
+    if asset not in ASSETS:
+        raise HTTPException(400, "Ativo nao permitido.")
+    if timeframe not in allowed:
+        raise HTTPException(400, "Periodo grafico nao permitido.")
+    limit = max(30, min(limit, 500))
+    try:
+        candles = public_exchange.fetch_ohlcv(symbol_for(asset), timeframe=timeframe, limit=limit)
+        return {"asset": asset, "symbol": symbol_for(asset), "timeframe": timeframe,
+                "count": len(candles),
+                "candles": [{"time": int(c[0]/1000), "open": float(c[1]), "high": float(c[2]),
+                             "low": float(c[3]), "close": float(c[4]), "volume": float(c[5])}
+                            for c in candles],
+                "source": "Kraken", "time": now_iso()}
+    except Exception as exc:
+        logger.exception("Erro candles %s", asset)
+        raise HTTPException(502, f"Falha ao consultar candles da Kraken: {exc}")
+
+
+@app.get("/api/adaptive/status")
+def adaptive_status():
+    output = []
+    for asset in ASSETS:
+        try:
+            candles = fetch_closed_candles(asset, limit=500)
+            report = evaluate_strategies(candles, EngineConfig(fee_rate=FEE_PERCENT))
+            decision = adaptive_decision(candles, EngineConfig(fee_rate=FEE_PERCENT))
+            row = {"asset": asset, "regime": detect_regime(candles),
+                   "decision": decision, "evaluation": report}
+            db_execute("""INSERT INTO adaptive_strategy_runs(asset,regime,selected_strategy,eligible,report)
+                          VALUES(%s,%s,%s,%s,%s::jsonb)""",
+                       (asset, row["regime"].get("regime"),
+                        report.get("selected_strategy"), bool(report.get("eligible")),
+                        json.dumps(row, default=str)))
+            output.append(row)
+        except Exception as exc:
+            output.append({"asset": asset, "error": str(exc)})
+    return {"engine_version": ENGINE_VERSION, "results": output,
+            "warning": "Backtest historico nao garante resultados futuros; diagnostico nao envia ordens."}
+
+
+@app.get("/api/adaptive/history")
+def adaptive_history():
+    return db_execute("SELECT * FROM adaptive_strategy_runs ORDER BY id DESC LIMIT 40", fetch="all")
