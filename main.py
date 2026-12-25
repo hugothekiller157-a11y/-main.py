@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 import ccxt
+from psycopg import OperationalError, InterfaceError
 from psycopg_pool import ConnectionPool
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException
@@ -25,7 +26,7 @@ from adaptive_engine_580 import (
     adaptive_decision
 )
 
-# INTEGRAÇÃO DRY-RUN: módulo isolado, sem execução de ordens reais.
+# INTEGRACAO DRY-RUN: modulo isolado, sem execucao de ordens reais.
 from dry_run_engine import (
     router as dry_run_router,
     initialize_dry_run_database
@@ -107,8 +108,8 @@ def as_float(value, default=0.0):
 
 def sanitize_json(value):
     """
-    Converte valores não finitos para None,
-    permitindo serialização JSON compatível com PostgreSQL.
+    Converte valores nao finitos para None,
+    permitindo serializacao JSON compativel com PostgreSQL.
     """
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -141,20 +142,48 @@ def get_connection():
 
 
 def db_execute(query, params=None, fetch=None):
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(query, params or ())
+    """
+    Executa consultas no Neon.
 
-            if fetch == "one":
-                return cur.fetchone()
+    Leituras identificadas por fetch='one' ou fetch='all'
+    podem ser repetidas uma unica vez se a conexao cair.
 
-            if fetch == "all":
-                return cur.fetchall()
+    Escritas nao sao repetidas automaticamente para evitar
+    duplicidade em caso de resultado de commit desconhecido.
+    """
+    attempts = 2 if fetch in ("one", "all") else 1
 
-            return cur.rowcount
+    for attempt in range(attempts):
+        try:
+            with get_connection() as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(query, params or ())
+
+                    if fetch == "one":
+                        return cur.fetchone()
+
+                    if fetch == "all":
+                        return cur.fetchall()
+
+                    return cur.rowcount
+
+        except (OperationalError, InterfaceError) as exc:
+            if attempt + 1 >= attempts:
+                raise
+
+            logger.warning(
+                "Conexao Neon caiu durante leitura; "
+                "tentando novamente uma vez (%s).",
+                type(exc).__name__
+            )
 
 
 def db_transaction(callback):
+    """
+    Transacoes nunca recebem repeticao automatica.
+    Isso evita duplicar operacoes se a conexao cair
+    durante ou depois de um commit.
+    """
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor(row_factory=dict_row) as cur:
@@ -431,13 +460,22 @@ def initialize_database():
             "DATABASE_URL nao configurada."
         )
 
+    # Pool com verificacao de conexao e reciclagem de conexoes antigas.
     pool = ConnectionPool(
         conninfo=DATABASE_URL,
         min_size=1,
         max_size=6,
+        timeout=15,
+        max_lifetime=1800,
+        max_idle=300,
+        reconnect_timeout=30,
+        check=lambda conn: conn.execute("SELECT 1").fetchone(),
         kwargs={"row_factory": dict_row},
         open=True
     )
+
+    # Aguarda o pool estar pronto antes de iniciar as rotas.
+    pool.wait(timeout=30)
 
     statements = [
         """CREATE TABLE IF NOT EXISTS wallet (
@@ -1131,7 +1169,7 @@ async def lifespan(app):
 
     initialize_database()
 
-    # INTEGRAÇÃO DRY-RUN: tabela independente no Neon.
+    # INTEGRACAO DRY-RUN: tabela independente no Neon.
     initialize_dry_run_database()
 
     try:
@@ -1160,7 +1198,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# INTEGRAÇÃO DRY-RUN: registra as rotas /api/dry-run.
+# INTEGRACAO DRY-RUN: registra as rotas /api/dry-run.
 app.include_router(dry_run_router)
 
 
