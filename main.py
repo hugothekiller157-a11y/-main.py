@@ -16,12 +16,12 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
 # =========================================================
-# AUTOTRADER IA V5.0 - KRAKEN SPOT / USD
+# AUTOTRADER IA V5.0.2 - KRAKEN SPOT / USD
 # Simulacao e ledger real separados. Saques nunca sao usados.
 # Ordens reais permanecem bloqueadas por padrao.
 # =========================================================
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.0.1"
+APP_VERSION = "5.0.2"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
@@ -124,7 +124,7 @@ def get_usd_brl():
     urls = ["https://open.er-api.com/v6/latest/USD", "https://api.frankfurter.app/latest?from=USD&to=BRL"]
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "AutoTraderIA/5.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "AutoTraderIA/5.0.2"})
             with urllib.request.urlopen(req, timeout=10) as response:
                 data = json.loads(response.read().decode("utf-8"))
             rate = as_float(data.get("rates", {}).get("BRL"))
@@ -532,12 +532,12 @@ class LiveOrderRequest(BaseModel):
     amount_usd: Optional[float] = Field(default=2,gt=0,le=2)
 
 
-HTML_PAGE = """<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AutoTrader IA V5.0.1</title><style>
-*{box-sizing:border-box}body{margin:0;padding:18px;background:#0b1220;color:#e5e7eb;font-family:Arial,sans-serif}.container{max-width:950px;margin:auto}h1{color:#38bdf8}.card{background:#172235;border:1px solid #26364d;border-radius:12px;padding:16px;margin:12px 0}button{border:0;border-radius:8px;padding:12px 16px;margin:5px;font-weight:bold;cursor:pointer}.start{background:#16a34a;color:white}.stop{background:#dc2626;color:white}.scan{background:#2563eb;color:white}.value{font-size:23px;font-weight:bold;color:#38bdf8}.good{color:#4ade80}.bad{color:#f87171}small{color:#94a3b8}</style></head><body><div class='container'><h1>AutoTrader IA V5.0.1</h1><p>Kraken Spot | USD | Simulacao e conta real separadas</p>
+HTML_PAGE = """<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AutoTrader IA V5.0.2</title><style>
+*{box-sizing:border-box}body{margin:0;padding:18px;background:#0b1220;color:#e5e7eb;font-family:Arial,sans-serif}.container{max-width:950px;margin:auto}h1{color:#38bdf8}.card{background:#172235;border:1px solid #26364d;border-radius:12px;padding:16px;margin:12px 0}button{border:0;border-radius:8px;padding:12px 16px;margin:5px;font-weight:bold;cursor:pointer}.start{background:#16a34a;color:white}.stop{background:#dc2626;color:white}.scan{background:#2563eb;color:white}.value{font-size:23px;font-weight:bold;color:#38bdf8}.good{color:#4ade80}.bad{color:#f87171}small{color:#94a3b8}</style></head><body><div class='container'><h1>AutoTrader IA V5.0.2</h1><p>Kraken Spot | USD | Simulacao e conta real separadas</p>
 <div class='card'><h3>Monitor da simulacao</h3><div id='status'>Carregando...</div><button class='start' onclick="act('/api/start','POST')">INICIAR SIMULACAO</button><button class='stop' onclick="act('/api/stop','POST')">PARAR SIMULACAO</button><button class='scan' onclick="act('/api/scan','POST')">ANALISAR AGORA</button></div>
 <div class='card'><h3>Carteira simulada</h3><p>Saldo: <span class='value' id='cash'>--</span></p><p>Patrimonio: <span class='value' id='equity'>--</span></p><p>Resultado: <span id='profit'>--</span></p></div>
 <div class='card'><h3>Mercados</h3><div id='markets'>--</div></div><div class='card'><h3>Posicoes simuladas</h3><div id='positions'>--</div></div><div class='card'><h3>Historico simulado</h3><div id='history'>--</div></div>
-<div class='card'><b>Modulo real protegido</b><p>Ordens reais bloqueadas por padrao. Consulta e operacoes reais autenticadas pela API; limite maximo por compra: US$ 2.</p><small>V5.0.1 | Saques nao utilizados | Ledger real separado.</small></div></div><script>
+<div class='card'><b>Modulo real protegido</b><p>Ordens reais bloqueadas por padrao. Consulta e operacoes reais autenticadas pela API; limite maximo por compra: US$ 2.</p><small>V5.0.2 | Saques nao utilizados | Ledger real separado.</small></div></div><script>
 async function api(p,m='GET'){let r=await fetch(p,{method:m});let d=await r.json();if(!r.ok)throw Error(d.detail||'Erro');return d}function money(v){return v==null?'--':Number(v).toFixed(4)+' USD'}async function act(p,m){try{await api(p,m);await refresh()}catch(e){alert(e.message)}}async function refresh(){try{let s=await api('/api/status');document.getElementById('status').innerHTML=s.simulation_running?'<span class="good">SIMULACAO ATIVA</span>':'<span class="bad">SIMULACAO PARADA</span>';let w=await api('/api/simulation');document.getElementById('cash').textContent=money(w.cash_usd);document.getElementById('equity').textContent=money(w.equity_usd);document.getElementById('profit').textContent=money(w.profit_usd);document.getElementById('positions').innerHTML=(w.positions||[]).map(p=>`<p>${p.symbol} | ${Number(p.quantity).toFixed(8)} | ${money(p.cost_usd)}</p>`).join('')||'Nenhuma posicao';let m=await api('/api/markets');document.getElementById('markets').innerHTML=m.map(x=>`<p>${x.symbol} | ${x.signal} | ${x.price||x.error||''}</p>`).join('');let h=await api('/api/history');document.getElementById('history').innerHTML=h.trades.map(t=>`<p>${t.symbol||t.asset} | ${t.side} | ${t.side==='COMPRA'?'Custo total: ':'Liquido da venda: '}${money(t.net_usd)} | ${t.side==='COMPRA'?'PnL realizado: 0.0000 USD':('PnL: '+money(t.pnl))} | ${t.reason}</p>`).join('')||'Sem operacoes'}catch(e){document.getElementById('status').textContent='Erro: '+e.message}}refresh();setInterval(refresh,15000);
 </script></body></html>"""
 
@@ -621,7 +621,12 @@ def simulation():
 
 @app.get("/api/history")
 def history():
-    return jsonable_encoder({"trades":db_execute("SELECT * FROM trades ORDER BY id DESC LIMIT 100",fetch="all"),
+    # Mantem os registros historicos intactos. Para compras, PnL realizado e zero;
+    # a taxa de compra ja compoe o custo total da posicao e sera considerada na venda.
+    trades = db_execute("""SELECT *,
+        CASE WHEN UPPER(side)='COMPRA' THEN 0.0 ELSE pnl END AS realized_pnl_usd
+        FROM trades ORDER BY id DESC LIMIT 100""", fetch="all")
+    return jsonable_encoder({"trades":trades,
         "positions":get_positions(),"live_trades":db_execute("SELECT * FROM live_trades ORDER BY id DESC LIMIT 100",fetch="all"),
         "live_positions":db_execute("SELECT * FROM live_positions ORDER BY asset",fetch="all"),
         "live_orders":db_execute("SELECT * FROM live_orders ORDER BY id DESC LIMIT 100",fetch="all")})
