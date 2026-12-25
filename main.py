@@ -1,6 +1,7 @@
 
 import os
 import json
+import math
 import asyncio
 import logging
 import urllib.request
@@ -96,6 +97,31 @@ def as_float(value, default=0.0):
         return float(value) if value is not None else default
     except (TypeError, ValueError):
         return default
+
+
+def sanitize_json(value):
+    """
+    Converte valores não finitos para None,
+    permitindo serialização JSON compatível com PostgreSQL.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return value
+
+    if isinstance(value, dict):
+        return {
+            key: sanitize_json(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [
+            sanitize_json(item)
+            for item in value
+        ]
+
+    return value
 
 
 def symbol_for(asset):
@@ -1758,12 +1784,12 @@ def adaptive_status():
 
             regime = detect_regime(candles)
 
-            row = {
+            row = sanitize_json({
                 "asset": asset,
                 "regime": regime,
                 "decision": decision,
                 "evaluation": report
-            }
+            })
 
             db_execute("""
                 INSERT INTO adaptive_strategy_runs(
@@ -1777,7 +1803,11 @@ def adaptive_status():
                 else str(regime),
                 report.get("selected_strategy"),
                 bool(report.get("eligible")),
-                json.dumps(row, default=str)
+                json.dumps(
+                    row,
+                    default=str,
+                    allow_nan=False
+                )
             ))
 
             output.append(row)
