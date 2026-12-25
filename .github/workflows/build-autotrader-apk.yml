@@ -8,20 +8,25 @@ jobs:
   build:
     runs-on: ubuntu-24.04
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Baixar codigo
         uses: actions/checkout@v4
 
-      - name: Configurar Java 17
+      - name: Configurar Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Preparar Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Verificar Android SDK
+        run: |
+          echo "Verificando Android SDK..."
+          ls "$ANDROID_HOME/platforms"
+          ls "$ANDROID_HOME/build-tools"
 
       - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -32,7 +37,6 @@ jobs:
         shell: bash
         run: |
           mkdir -p app/src/main/java/com/autotraderia/app52
-          mkdir -p app/src/main/res/values
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -59,11 +63,6 @@ jobs:
           }
           EOF
 
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          EOF
-
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
@@ -80,49 +79,27 @@ jobs:
                   versionCode 520
                   versionName '5.2.0'
               }
-
-              buildTypes {
-                  release {
-                      minifyEnabled false
-                  }
-              }
-
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
           }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:allowBackup="false"
-                  android:label="AutoTrader IA 5.2"
-                  android:theme="@style/AppTheme">
+                  android:label="AutoTrader IA 5.2.0"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:usesCleartextTraffic="false">
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
                       <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
               </application>
           </manifest>
-          EOF
-
-          cat > app/src/main/res/values/styles.xml <<'EOF'
-          <resources>
-              <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-                  <item name="android:fontFamily">sans</item>
-                  <item name="android:colorAccent">#16C784</item>
-                  <item name="android:statusBarColor">#101820</item>
-                  <item name="android:navigationBarColor">#101820</item>
-                  <item name="android:windowLightStatusBar">false</item>
-              </style>
-          </resources>
           EOF
 
           cat > app/src/main/java/com/autotraderia/app52/MainActivity.java <<'EOF'
@@ -130,46 +107,38 @@ jobs:
 
           import android.app.Activity;
           import android.os.Bundle;
-          import android.webkit.WebChromeClient;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.WebSettings;
+          import android.view.View;
+          import android.graphics.Color;
 
           public class MainActivity extends Activity {
               private WebView webView;
-
-              private static final String HOME_URL =
-                  "https://main-py-1-pa76.onrender.com/app52";
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
 
-                  getWindow().setStatusBarColor(0xFF101820);
-                  getWindow().setNavigationBarColor(0xFF101820);
+                  getWindow().setStatusBarColor(Color.rgb(10, 15, 25));
+                  getWindow().setNavigationBarColor(Color.rgb(10, 15, 25));
 
                   webView = new WebView(this);
-                  setContentView(webView);
+                  webView.setBackgroundColor(Color.rgb(10, 15, 25));
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
                   settings.setDatabaseEnabled(true);
-                  settings.setLoadWithOverviewMode(true);
-                  settings.setUseWideViewPort(true);
+                  settings.setLoadsImagesAutomatically(true);
                   settings.setSupportZoom(true);
-                  settings.setMixedContentMode(
-                      WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                  );
+                  settings.setBuiltInZoomControls(true);
+                  settings.setDisplayZoomControls(false);
 
                   webView.setWebViewClient(new WebViewClient());
-                  webView.setWebChromeClient(new WebChromeClient());
+                  setContentView(webView);
 
-                  if (savedInstanceState != null) {
-                      webView.restoreState(savedInstanceState);
-                  } else {
-                      webView.loadUrl(HOME_URL);
-                  }
+                  webView.loadUrl("https://main-py-1-pa76.onrender.com/app52");
               }
 
               @Override
@@ -180,30 +149,13 @@ jobs:
                       super.onBackPressed();
                   }
               }
-
-              @Override
-              protected void onSaveInstanceState(Bundle outState) {
-                  super.onSaveInstanceState(outState);
-                  if (webView != null) {
-                      webView.saveState(outState);
-                  }
-              }
-
-              @Override
-              protected void onDestroy() {
-                  if (webView != null) {
-                      webView.destroy();
-                      webView = null;
-                  }
-                  super.onDestroy();
-              }
           }
           EOF
 
       - name: Compilar APK
         run: gradle assembleDebug
 
-      - name: Salvar APK
+      - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
           name: AutoTrader-IA-5.2.0-APK
