@@ -34,7 +34,7 @@ from dry_run_engine import (
 
 
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.8.1"
+APP_VERSION = "5.8.2"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 
@@ -729,8 +729,6 @@ def fetch_closed_candles(asset, timeframe=None, limit=230):
 
     return [
         {
-            # Kraken/CCXT fornece timestamp em milissegundos.
-            # O motor adaptativo recebe time em segundos.
             "time": int(c[0] / 1000),
             "timestamp": int(c[0]),
             "open": float(c[1]),
@@ -755,32 +753,41 @@ def analyze_market(asset):
 
     price = closes[-1]
 
+    # Indicadores mantidos para exibicao e diagnostico.
+    # EMA e RSI nao autorizam mais compras ou vendas.
     ema9 = calculate_ema(closes, 9)
     ema21 = calculate_ema(closes, 21)
     ema200 = calculate_ema(closes, 200)
     rsi = calculate_rsi(closes, 14)
-
-    signal = "NEUTRO"
-
-    if all(x is not None for x in (ema9, ema21, ema200, rsi)):
-        if ema9 > ema21 and price > ema200 and 40 <= rsi <= 68:
-            signal = "COMPRA"
-
-        elif ema9 < ema21 or price < ema200 or rsi >= 75:
-            signal = "VENDA"
 
     adaptive = adaptive_decision(
         candles,
         EngineConfig(fee_rate=FEE_PERCENT)
     )
 
-    adaptive_report = adaptive.get("report", {})
-    adaptive_eligible = bool(adaptive_report.get("eligible"))
+    if not isinstance(adaptive, dict):
+        adaptive = {
+            "decision": "NEUTRO",
+            "reason": "resposta_adaptativa_invalida",
+            "strategy": None,
+            "confidence": 0.0,
+            "approved": False,
+            "regime": None
+        }
 
-    if adaptive_eligible:
-        signal = normalize_adaptive_action(
-            adaptive.get("action")
-        )
+    # O motor 5.8.1 retorna approved e decision.
+    adaptive_approved = bool(adaptive.get("approved"))
+
+    adaptive_decision_value = normalize_adaptive_action(
+        adaptive.get("decision")
+    )
+
+    # Sem aprovacao, o sinal obrigatoriamente sera neutro.
+    signal = (
+        adaptive_decision_value
+        if adaptive_approved
+        else "NEUTRO"
+    )
 
     return {
         "asset": asset,
@@ -793,17 +800,13 @@ def analyze_market(asset):
         "signal": signal,
         "adaptive": {
             "engine_version": ENGINE_VERSION,
-            "action": adaptive.get("action"),
-            "normalized_action": (
-                normalize_adaptive_action(adaptive.get("action"))
-                if adaptive_eligible else "NEUTRO"
-            ),
+            "decision": adaptive.get("decision"),
+            "normalized_action": signal,
             "strategy": adaptive.get("strategy"),
-            "regime": (
-                adaptive.get("regime")
-                or adaptive_report.get("regime", {}).get("regime")
-            ),
-            "eligible": adaptive_eligible,
+            "regime": adaptive.get("regime"),
+            "approved": adaptive_approved,
+            "eligible": adaptive_approved,
+            "confidence": adaptive.get("confidence", 0.0),
             "reason": adaptive.get("reason")
         },
         "time": now_iso()
@@ -1019,10 +1022,25 @@ def simulate_sell(asset, price, reason):
 def process_sim_signal(result):
     asset = result["asset"]
     price = as_float(result["price"])
-    signal = result["signal"]
+
+    # Segunda camada de seguranca:
+    # somente uma decisao aprovada pode gerar sinal operacional.
+    adaptive = result.get("adaptive") or {}
+
+    approved = bool(adaptive.get("approved"))
+
+    signal = (
+        normalize_adaptive_action(
+            adaptive.get("decision")
+        )
+        if approved
+        else "NEUTRO"
+    )
 
     pos = get_sim_position(asset)
 
+    # As protecoes de saida continuam funcionando mesmo
+    # quando nenhuma estrategia nova esta aprovada.
     if pos:
         entry = as_float(pos["entry_price"])
 
@@ -1037,21 +1055,26 @@ def process_sim_signal(result):
         if change >= TAKE_PROFIT_PERCENT:
             return simulate_sell(asset, price, "TAKE PROFIT")
 
-        if signal == "VENDA":
+        # Venda por sinal somente se o motor aprovou.
+        if approved and signal == "VENDA":
             return simulate_sell(asset, price, "SINAL_VENDA")
 
         return {
             "status": "holding",
             "symbol": symbol_for(asset),
-            "change_percent": change * 100
+            "change_percent": change * 100,
+            "adaptive_approved": approved
         }
 
-    if signal == "COMPRA":
+    # Compra somente com aprovacao explicita do motor.
+    if approved and signal == "COMPRA":
         return simulate_buy(asset, price)
 
     return {
         "status": "waiting",
-        "signal": signal
+        "signal": signal,
+        "adaptive_approved": approved,
+        "reason": adaptive.get("reason")
     }
 
 
@@ -1179,7 +1202,7 @@ def ensure_live_armed():
 
     raise HTTPException(
         403,
-        "Execucao real desabilitada nesta compilacao 5.8.1."
+        "Execucao real desabilitada nesta compilacao 5.8.2."
     )
 
 
@@ -1638,7 +1661,7 @@ def live_arm(
 
     raise HTTPException(
         403,
-        "Modulo de ordens reais permanece bloqueado na versao 5.8.1."
+        "Modulo de ordens reais permanece bloqueado na versao 5.8.2."
     )
 
 
@@ -1731,7 +1754,7 @@ def backup(
         content=jsonable_encoder(data),
         headers={
             "Content-Disposition":
-            "attachment; filename=autotrader-v5-8-1-backup.json"
+            "attachment; filename=autotrader-v5-8-2-backup.json"
         }
     )
 
@@ -1869,6 +1892,12 @@ def adaptive_status():
                 "evaluation": report
             })
 
+            # O engine retorna best_strategy e approved.
+            # Os nomes antigos selected_strategy/eligible
+            # nao fazem parte do schema atual.
+            selected_strategy = report.get("best_strategy")
+            eligible = bool(report.get("approved"))
+
             db_execute("""
                 INSERT INTO adaptive_strategy_runs(
                     asset,regime,selected_strategy,eligible,report
@@ -1879,8 +1908,8 @@ def adaptive_status():
                 regime.get("regime")
                 if isinstance(regime, dict)
                 else str(regime),
-                report.get("selected_strategy"),
-                bool(report.get("eligible")),
+                selected_strategy,
+                eligible,
                 json.dumps(
                     row,
                     default=str,
