@@ -1,4 +1,3 @@
-
 import os
 import json
 import asyncio
@@ -16,13 +15,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
-from adaptive_engine_570 import (
+from adaptive_engine_580 import (
     ENGINE_VERSION, EngineConfig, detect_regime,
     evaluate_strategies, adaptive_decision
 )
 
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.7.0"
+APP_VERSION = "5.8.0"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 
@@ -173,7 +172,7 @@ def get_usd_brl():
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AutoTraderIA/5.7.0"}
+                headers={"User-Agent": "AutoTraderIA/5.8.0"}
             )
 
             with urllib.request.urlopen(req, timeout=10) as response:
@@ -585,10 +584,7 @@ def initialize_database():
 
     logger.info(
         "Neon conectado; estruturas aditivas; ledger real separado."
-    )
-
-
-def calculate_ema(values, period):
+    )def calculate_ema(values, period):
     if len(values) < period:
         return None
 
@@ -1031,10 +1027,7 @@ async def simulation_monitor():
 
     finally:
         monitor_running = False
-        logger.info("Monitor finalizado.")
-
-
-def read_live_control():
+   def read_live_control():
     return db_execute(
         "SELECT * FROM live_control WHERE id=1",
         fetch="one"
@@ -1073,7 +1066,7 @@ def ensure_live_armed():
 
     raise HTTPException(
         403,
-        "Execucao real desabilitada nesta compilacao 5.7.0."
+        "Execucao real desabilitada nesta compilacao 5.8.0."
     )
 
 
@@ -1137,10 +1130,10 @@ def home():
     <html>
     <head>
         <meta charset='utf-8'>
-        <title>AutoTrader IA 5.7.0</title>
+        <title>AutoTrader IA 5.8.0</title>
     </head>
     <body>
-        <h1>AutoTrader IA 5.7.0</h1>
+        <h1>AutoTrader IA 5.8.0</h1>
         <p>Backend operacional. Abra /app52 para o painel.</p>
     </body>
     </html>
@@ -1493,10 +1486,7 @@ def live_preflight(
         raise HTTPException(
             502,
             "Falha na verificacao somente leitura da Kraken."
-        )
-
-
-@app.get("/api/live/status")
+   @app.get("/api/live/status")
 def live_status(
     x_app_token: Optional[str] = Header(default=None)
 ):
@@ -1529,7 +1519,7 @@ def live_arm(
 
     raise HTTPException(
         403,
-        "Modulo de ordens reais permanece bloqueado na versao 5.7.0."
+        "Modulo de ordens reais permanece bloqueado na versao 5.8.0."
     )
 
 
@@ -1622,7 +1612,7 @@ def backup(
         content=jsonable_encoder(data),
         headers={
             "Content-Disposition":
-            "attachment; filename=autotrader-v5-7-0-backup.json"
+            "attachment; filename=autotrader-v5-8-0-backup.json"
         }
     )
 
@@ -1800,4 +1790,4 @@ def adaptive_history():
     return db_execute(
         "SELECT * FROM adaptive_strategy_runs ORDER BY id DESC LIMIT 40",
         fetch="all"
-    )
+    )     )     logger.info("Monitor finalizado.")
