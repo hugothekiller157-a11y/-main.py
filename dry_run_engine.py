@@ -6,6 +6,7 @@ AutoTrader IA 5.8.0 — DRY-RUN isolado.
 - Nao utiliza credenciais privadas.
 - Nao envia, altera ou cancela ordens.
 - Registra intencoes em tabela separada.
+- Retorna diagnostico detalhado de cada estrategia.
 """
 
 import os
@@ -80,6 +81,8 @@ def require_token(token: Optional[str]):
 
 
 def safe_json(value):
+    """Remove valores nao finitos para compatibilidade com JSON e JSONB."""
+
     if isinstance(value, float):
         return value if math.isfinite(value) else None
 
@@ -93,6 +96,87 @@ def safe_json(value):
         return [safe_json(item) for item in value]
 
     return value
+
+
+def diagnostic_summary(decision):
+    """
+    Extrai diagnosticos do motor adaptativo sem alterar
+    os criterios de aprovacao ou os sinais.
+
+    Omite curvas de patrimonio e listas extensas de trades
+    para manter a resposta e o armazenamento mais leves.
+    """
+
+    if not isinstance(decision, dict):
+        return {}
+
+    evaluation = decision.get("evaluation")
+
+    if not isinstance(evaluation, dict):
+        evaluation = {}
+
+    strategies_data = evaluation.get("strategies", {})
+
+    if not isinstance(strategies_data, dict):
+        strategies_data = {}
+
+    metric_keys = (
+        "approved",
+        "reason",
+        "total_trades",
+        "positive_folds",
+        "folds_with_trades",
+        "total_return_pct",
+        "max_drawdown_pct",
+        "max_fold_drawdown_pct",
+        "expectancy",
+        "profit_factor",
+        "drawdown_method",
+        "parameter_optimization"
+    )
+
+    strategy_diagnostics = {}
+
+    for strategy_name, strategy_data in strategies_data.items():
+        if not isinstance(strategy_data, dict):
+            continue
+
+        summary = {
+            key: strategy_data.get(key)
+            for key in metric_keys
+            if key in strategy_data
+        }
+
+        # Mantem os resultados individuais dos folds.
+        # Nao inclui equity_curve ou listas completas de trades.
+        folds = strategy_data.get("folds")
+
+        if isinstance(folds, list):
+            summary["folds"] = safe_json(folds)
+        else:
+            summary["folds"] = []
+
+        strategy_diagnostics[str(strategy_name)] = summary
+
+    evaluation_summary = {
+        "approved": evaluation.get("approved"),
+        "reason": evaluation.get("reason"),
+        "best_strategy": evaluation.get("best_strategy"),
+        "validation": safe_json(
+            evaluation.get("validation")
+        ),
+        "strategies": strategy_diagnostics
+    }
+
+    return safe_json({
+        "approved": decision.get("approved"),
+        "decision": decision.get("decision"),
+        "reason": decision.get("reason"),
+        "strategy": decision.get("strategy"),
+        "confidence": decision.get("confidence"),
+        "regime": decision.get("regime"),
+        "evaluation": evaluation_summary
+    })
 
 
 def db_connection():
@@ -246,7 +330,9 @@ def dry_run_scan(
                 results.append({
                     "asset": asset,
                     "status": "SKIPPED",
-                    "reason": "candles_insuficientes"
+                    "reason": "candles_insuficientes",
+                    "candles_received": len(candles),
+                    "minimum_required": 200
                 })
                 continue
 
@@ -255,23 +341,28 @@ def dry_run_scan(
                 config
             )
 
+            # Diagnostico detalhado, inclusive para estrategias rejeitadas.
+            diagnostics = diagnostic_summary(decision)
+
+            side = str(
+                decision.get("decision", "NEUTRO")
+            ).upper()
+
             # Exige aprovacao do motor adaptativo.
             if not decision.get("approved"):
                 results.append({
                     "asset": asset,
                     "status": "NOT_APPROVED",
-                    "decision": decision.get("decision", "NEUTRO"),
+                    "decision": side,
                     "reason": decision.get(
                         "reason",
                         "estrategia_nao_aprovada"
-                    )
+                    ),
+                    "diagnostics": diagnostics
                 })
                 continue
 
-            side = str(
-                decision.get("decision", "")
-            ).upper()
-
+            # Aprovacao historica nao significa sinal atual.
             if side not in ("COMPRA", "VENDA"):
                 results.append({
                     "asset": asset,
@@ -280,7 +371,8 @@ def dry_run_scan(
                     "reason": decision.get(
                         "reason",
                         "sem_sinal_atual"
-                    )
+                    ),
+                    "diagnostics": diagnostics
                 })
                 continue
 
@@ -292,8 +384,9 @@ def dry_run_scan(
 
             signal_time = candles[-1]["time"]
 
+            # Persiste o diagnostico resumido, sem curvas extensas.
             report_json = json.dumps(
-                safe_json(decision),
+                diagnostics,
                 ensure_ascii=False,
                 allow_nan=False,
                 default=str
@@ -357,6 +450,7 @@ def dry_run_scan(
                     "estimated_quantity": quantity,
                     "reference_price": price,
                     "estimated_fee_usd": round(fee, 8),
+                    "diagnostics": diagnostics,
                     "message": (
                         "Simulacao registrada. "
                         "Nenhuma ordem enviada."
@@ -367,7 +461,8 @@ def dry_run_scan(
                 results.append({
                     "asset": asset,
                     "status": "ALREADY_RECORDED",
-                    "reason": "sinal_deste_candle_ja_registrado"
+                    "reason": "sinal_deste_candle_ja_registrado",
+                    "diagnostics": diagnostics
                 })
 
         except Exception as exc:
@@ -411,7 +506,7 @@ def dry_run_history(
             SELECT id, asset, symbol, side, strategy, regime,
                    requested_usd, estimated_quantity,
                    reference_price, estimated_fee_usd,
-                   signal_time, status, created_at
+                   signal_time, status, created_at, report
             FROM dry_run_orders
             ORDER BY id DESC
             LIMIT %s
