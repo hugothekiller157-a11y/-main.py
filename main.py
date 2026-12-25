@@ -25,6 +25,12 @@ from adaptive_engine_580 import (
     adaptive_decision
 )
 
+# INTEGRAÇÃO DRY-RUN: módulo isolado, sem execução de ordens reais.
+from dry_run_engine import (
+    router as dry_run_router,
+    initialize_dry_run_database
+)
+
 
 APP_NAME = "AutoTrader IA"
 APP_VERSION = "5.8.0"
@@ -1125,6 +1131,9 @@ async def lifespan(app):
 
     initialize_database()
 
+    # INTEGRAÇÃO DRY-RUN: tabela independente no Neon.
+    initialize_dry_run_database()
+
     try:
         yield
 
@@ -1150,6 +1159,9 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan
 )
+
+# INTEGRAÇÃO DRY-RUN: registra as rotas /api/dry-run.
+app.include_router(dry_run_router)
 
 
 class LiveOrderRequest(BaseModel):
