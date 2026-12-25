@@ -11,6 +11,7 @@ AutoTrader IA 5.8.0 — DRY-RUN isolado.
 import os
 import json
 import math
+import hmac
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -25,7 +26,6 @@ from adaptive_engine_580 import EngineConfig, adaptive_decision
 logger = logging.getLogger("AutoTraderIA.DRY_RUN")
 router = APIRouter(tags=["DRY-RUN"])
 
-APP_TOKEN = os.getenv("APP_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
 FEE_RATE = max(0.0, float(os.getenv("FEE_PERCENT", "0.0026")))
@@ -49,11 +49,34 @@ def now_iso():
 
 
 def require_token(token: Optional[str]):
-    if not APP_TOKEN:
-        raise HTTPException(503, "APP_TOKEN nao configurado.")
+    """
+    Consulta APP_TOKEN diretamente do ambiente em cada requisicao.
+    Nao registra nem retorna o token em logs ou respostas.
+    """
 
-    if not token or token != APP_TOKEN:
-        raise HTTPException(401, "APP_TOKEN ausente ou invalido.")
+    expected_token = os.getenv("APP_TOKEN", "").strip()
+    received_token = (token or "").strip()
+
+    if not expected_token:
+        raise HTTPException(
+            503,
+            "APP_TOKEN nao configurado no Render."
+        )
+
+    if not received_token:
+        raise HTTPException(
+            401,
+            "Cabecalho X-App-Token ausente."
+        )
+
+    if not hmac.compare_digest(
+        received_token,
+        expected_token
+    ):
+        raise HTTPException(
+            401,
+            "APP_TOKEN invalido."
+        )
 
 
 def safe_json(value):
@@ -73,11 +96,16 @@ def safe_json(value):
 
 
 def db_connection():
-    if not DATABASE_URL:
-        raise HTTPException(503, "DATABASE_URL nao configurada.")
+    database_url = os.getenv("DATABASE_URL", "").strip()
+
+    if not database_url:
+        raise HTTPException(
+            503,
+            "DATABASE_URL nao configurada."
+        )
 
     return connect(
-        DATABASE_URL,
+        database_url,
         row_factory=dict_row
     )
 
@@ -157,7 +185,10 @@ def fetch_reference_price(asset, side):
 
 @router.get("/api/dry-run/status")
 def dry_run_status(
-    x_app_token: Optional[str] = Header(default=None)
+    x_app_token: Optional[str] = Header(
+        default=None,
+        alias="X-App-Token"
+    )
 ):
     require_token(x_app_token)
 
@@ -193,7 +224,10 @@ def dry_run_status(
 
 @router.post("/api/dry-run/scan")
 def dry_run_scan(
-    x_app_token: Optional[str] = Header(default=None)
+    x_app_token: Optional[str] = Header(
+        default=None,
+        alias="X-App-Token"
+    )
 ):
     require_token(x_app_token)
 
@@ -243,7 +277,10 @@ def dry_run_scan(
                     "asset": asset,
                     "status": "NO_SIGNAL",
                     "decision": side or "NEUTRO",
-                    "reason": decision.get("reason", "sem_sinal_atual")
+                    "reason": decision.get(
+                        "reason",
+                        "sem_sinal_atual"
+                    )
                 })
                 continue
 
@@ -320,7 +357,10 @@ def dry_run_scan(
                     "estimated_quantity": quantity,
                     "reference_price": price,
                     "estimated_fee_usd": round(fee, 8),
-                    "message": "Simulacao registrada. Nenhuma ordem enviada."
+                    "message": (
+                        "Simulacao registrada. "
+                        "Nenhuma ordem enviada."
+                    )
                 })
 
             else:
@@ -357,7 +397,10 @@ def dry_run_scan(
 @router.get("/api/dry-run/history")
 def dry_run_history(
     limit: int = 50,
-    x_app_token: Optional[str] = Header(default=None)
+    x_app_token: Optional[str] = Header(
+        default=None,
+        alias="X-App-Token"
+    )
 ):
     require_token(x_app_token)
 
