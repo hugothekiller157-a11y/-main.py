@@ -16,12 +16,13 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
 # =========================================================
-# AUTOTRADER IA V5.1 - KRAKEN SPOT / USD
+# AUTOTRADER IA V5.1.1 - KRAKEN SPOT / USD
 # Simulacao e ledger real separados. Sem saques.
 # Ordens reais bloqueadas por padrao.
+# Historico simulado reconciliado por custo FIFO.
 # =========================================================
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.1.1"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
@@ -124,7 +125,7 @@ def get_usd_brl():
     urls = ["https://open.er-api.com/v6/latest/USD", "https://api.frankfurter.app/latest?from=USD&to=BRL"]
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "AutoTraderIA/5.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "AutoTraderIA/5.1.1"})
             with urllib.request.urlopen(req, timeout=10) as response:
                 data = json.loads(response.read().decode("utf-8"))
             rate = as_float(data.get("rates", {}).get("BRL"))
@@ -149,6 +150,125 @@ def get_sim_position(asset):
 
 def get_live_position(asset):
     return db_execute("SELECT * FROM live_positions WHERE asset=%s", (asset,), "one")
+
+
+def reconcile_simulated_history():
+    """
+    Recalcula vendas simuladas pelo custo FIFO.
+    Preserva pnl antigo em legacy_pnl e audita cada venda uma unica vez.
+    Nao altera carteira, posicoes abertas ou ledger real.
+    """
+    def op(cur):
+        cur.execute("""
+            SELECT id, asset, side, price, quantity, fee, pnl,
+                   gross_usd, fee_usd, net_usd, created_at
+            FROM trades
+            WHERE UPPER(side) IN ('COMPRA', 'VENDA')
+            ORDER BY created_at ASC, id ASC
+            FOR UPDATE
+        """)
+        trades = cur.fetchall()
+
+        cur.execute("SELECT trade_id FROM simulation_pnl_reconciliation")
+        already_reconciled = {int(row["trade_id"]) for row in cur.fetchall()}
+
+        inventory = {}
+        blocked_assets = set()
+        corrected = 0
+
+        for trade in trades:
+            trade_id = int(trade["id"])
+            asset = str(trade["asset"] or "").upper()
+            side = str(trade["side"]).upper()
+            qty = as_float(trade["quantity"])
+            if not asset or qty <= 0:
+                continue
+
+            gross = as_float(trade["gross_usd"])
+            fee = as_float(trade["fee_usd"] if trade["fee_usd"] is not None else trade["fee"])
+            price_value = as_float(trade["price"])
+
+            if gross <= 0:
+                gross = price_value * qty
+
+            if side == "COMPRA":
+                # net_usd de compra representa o desembolso total quando existente.
+                buy_cost = as_float(trade["net_usd"])
+                if buy_cost <= 0:
+                    buy_cost = gross + fee
+                inventory.setdefault(asset, []).append({
+                    "quantity": qty,
+                    "cost": buy_cost
+                })
+                continue
+
+            if asset in blocked_assets:
+                continue
+
+            sale_net = as_float(trade["net_usd"])
+            if sale_net <= 0:
+                sale_net = gross - fee
+
+            lots = inventory.setdefault(asset, [])
+            remaining = qty
+            allocated_cost = 0.0
+            allocations = []
+
+            for lot in lots:
+                if remaining <= max(1e-12, qty * 1e-10):
+                    break
+                available = lot["quantity"]
+                if available <= 0:
+                    continue
+                used = min(remaining, available)
+                cost_part = lot["cost"] * (used / available)
+                allocations.append((lot, used, cost_part))
+                allocated_cost += cost_part
+                remaining -= used
+
+            tolerance = max(1e-10, qty * 1e-8)
+            if remaining > tolerance:
+                blocked_assets.add(asset)
+                logger.warning(
+                    "FIFO nao reconciliado para venda %s (%s): faltam %.12f unidades.",
+                    trade_id, asset, remaining
+                )
+                continue
+
+            new_pnl = sale_net - allocated_cost
+
+            # Consome os lotes para manter a sequencia FIFO, mesmo se ja auditada.
+            for lot, used, cost_part in allocations:
+                lot["quantity"] = max(0.0, lot["quantity"] - used)
+                lot["cost"] = max(0.0, lot["cost"] - cost_part)
+
+            if trade_id in already_reconciled:
+                continue
+
+            reconciled_at = now_iso()
+            old_pnl = as_float(trade["pnl"])
+
+            cur.execute("""
+                UPDATE trades
+                SET legacy_pnl = COALESCE(legacy_pnl, pnl),
+                    pnl = %s,
+                    pnl_reconciled_at = %s
+                WHERE id = %s
+            """, (new_pnl, reconciled_at, trade_id))
+
+            cur.execute("""
+                INSERT INTO simulation_pnl_reconciliation
+                    (trade_id, old_pnl, corrected_pnl, allocated_cost_usd,
+                     sale_net_usd, reconciled_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (trade_id) DO NOTHING
+            """, (trade_id, old_pnl, new_pnl, allocated_cost, sale_net, reconciled_at))
+            corrected += 1
+
+        return corrected
+
+    count = db_transaction(op)
+    logger.info("Reconciliacao FIFO concluida: %s venda(s) corrigida(s).", count)
 
 
 def initialize_database():
@@ -176,9 +296,27 @@ def initialize_database():
         fee DOUBLE PRECISION NOT NULL, pnl DOUBLE PRECISION NOT NULL,
         gross_usd DOUBLE PRECISION, fee_usd DOUBLE PRECISION, net_usd DOUBLE PRECISION,
         reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
-    for col, typ in [("symbol", "TEXT"), ("gross_usd", "DOUBLE PRECISION"),
-                     ("fee_usd", "DOUBLE PRECISION"), ("net_usd", "DOUBLE PRECISION")]:
+    for col, typ in [
+        ("symbol", "TEXT"),
+        ("gross_usd", "DOUBLE PRECISION"),
+        ("fee_usd", "DOUBLE PRECISION"),
+        ("net_usd", "DOUBLE PRECISION"),
+        ("legacy_pnl", "DOUBLE PRECISION"),
+        ("pnl_reconciled_at", "TEXT")
+    ]:
         db_execute(f"ALTER TABLE trades ADD COLUMN IF NOT EXISTS {col} {typ}")
+
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS simulation_pnl_reconciliation (
+            trade_id BIGINT PRIMARY KEY,
+            old_pnl DOUBLE PRECISION,
+            corrected_pnl DOUBLE PRECISION NOT NULL,
+            allocated_cost_usd DOUBLE PRECISION NOT NULL,
+            sale_net_usd DOUBLE PRECISION NOT NULL,
+            reconciled_at TEXT NOT NULL
+        )
+    """)
+
     db_execute("""CREATE TABLE IF NOT EXISTS cooldowns (
         asset TEXT NOT NULL, symbol TEXT, until_at TEXT NOT NULL, reason TEXT NOT NULL)""")
     db_execute("ALTER TABLE cooldowns ADD COLUMN IF NOT EXISTS symbol TEXT")
@@ -187,7 +325,15 @@ def initialize_database():
     db_execute("UPDATE trades SET symbol=asset || '/USD' WHERE symbol IS NULL AND asset IS NOT NULL")
     db_execute("UPDATE trades SET gross_usd=price*quantity WHERE gross_usd IS NULL")
     db_execute("UPDATE trades SET fee_usd=fee WHERE fee_usd IS NULL")
-    db_execute("UPDATE trades SET net_usd=gross_usd-fee_usd WHERE net_usd IS NULL")
+    # Compra: custo = bruto + taxa. Venda: recebimento = bruto - taxa.
+    db_execute("""
+        UPDATE trades
+        SET net_usd = CASE
+            WHEN UPPER(side) = 'COMPRA' THEN gross_usd + fee_usd
+            ELSE gross_usd - fee_usd
+        END
+        WHERE net_usd IS NULL
+    """)
     db_execute("UPDATE cooldowns SET symbol=asset || '/USD' WHERE symbol IS NULL AND asset IS NOT NULL")
 
     # Ledger exclusivo de operacoes reais, preservado separadamente.
@@ -220,6 +366,8 @@ def initialize_database():
         initial = INITIAL_CAPITAL_BRL / rate
         db_execute("""INSERT INTO wallet(id,currency,initial_capital_brl,usd_brl_rate_at_start,initial_capital_usd,cash_usd)
             VALUES(1,'USD',%s,%s,%s,%s)""", (INITIAL_CAPITAL_BRL, rate, initial, initial))
+
+    reconcile_simulated_history()
     logger.info("Neon conectado. Dados existentes preservados; ledger real separado.")
 
 
@@ -254,7 +402,7 @@ def analyze_market(asset):
     symbol = symbol_for(asset)
     candles = public_exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=230)
     if len(candles) > 1:
-        candles = candles[:-1]  # ignora candle ainda em formacao
+        candles = candles[:-1]
     if len(candles) < 201:
         raise RuntimeError("Historico insuficiente para indicadores.")
     closes = [as_float(c[4]) for c in candles]
@@ -548,7 +696,7 @@ class LiveOrderRequest(BaseModel):
 
 HTML_PAGE = r"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#08111f"><title>AutoTrader IA V5.1</title>
+<meta name="theme-color" content="#08111f"><title>AutoTrader IA V5.1.1</title>
 <style>
 :root{color-scheme:dark;--bg:#08111f;--panel:#111e30;--line:#24364d;--muted:#91a4bd;--cyan:#38bdf8;--green:#34d399;--red:#fb7185}
 *{box-sizing:border-box}body{margin:0;background:linear-gradient(160deg,#0b1a2d,#08111f 55%);color:#e5edf7;font:15px Arial,sans-serif}
@@ -567,7 +715,7 @@ input{width:100%;padding:12px;border-radius:9px;border:1px solid var(--line);bac
 #message{min-height:20px;color:#fbbf24;font-size:13px}
 @media(max-width:650px){main{padding:12px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:13px}.kpi{font-size:19px}h1{font-size:22px}}
 </style></head><body><main>
-<div class="top"><div><h1>AutoTrader IA</h1><div class="muted">Kraken Spot · USD · V5.1.0</div></div><span class="pill" id="connection">Conectando...</span></div>
+<div class="top"><div><h1>AutoTrader IA</h1><div class="muted">Kraken Spot · USD · V5.1.1</div></div><span class="pill" id="connection">Conectando...</span></div>
 <section class="card"><h2>Protecao do painel</h2><div class="notice">Informe o APP_TOKEN configurado no Render para liberar os comandos. O token fica somente nesta sessao do navegador e nao esta gravado no aplicativo.</div>
 <div class="row"><input id="token" type="password" placeholder="Cole seu APP_TOKEN aqui" autocomplete="off"><button onclick="saveToken()">VALIDAR TOKEN</button><button onclick="clearToken()">LIMPAR</button></div><div id="message"></div></section>
 <section class="card"><h2>Monitor da simulacao</h2><div id="status" class="muted">Carregando...</div>
@@ -580,7 +728,7 @@ input{width:100%;padding:12px;border-radius:9px;border:1px solid var(--line);bac
 <section class="card"><h2>Posicoes simuladas</h2><div class="tablewrap"><table><thead><tr><th>Ativo</th><th>Quantidade</th><th>Custo</th><th>Preco atual</th></tr></thead><tbody id="positions"><tr><td colspan="4">Carregando...</td></tr></tbody></table></div></section>
 <section class="card"><h2>Historico de operacoes simuladas</h2><div class="tablewrap"><table><thead><tr><th>Data</th><th>Par</th><th>Lado</th><th>Valor liquido/custo</th><th>PnL realizado</th><th>Motivo</th></tr></thead><tbody id="history"><tr><td colspan="6">Carregando...</td></tr></tbody></table></div></section>
 <section class="card"><h2>Modulo real protegido</h2><p class="notice">Operacoes reais permanecem desativadas por padrao. Limite tecnico maximo de compra: US$ 2 por ordem. O sistema nao usa permissao de saque. Nao ative LIVE_TRADING_ENABLED durante os testes.</p>
-<small>Carteira simulada e ledger real separados · V5.1.0</small></section>
+<small>Carteira simulada e ledger real separados · V5.1.1</small></section>
 </main><script>
 const $=id=>document.getElementById(id);
 function token(){return sessionStorage.getItem('autotrader_token')||''}
@@ -615,7 +763,7 @@ async function refresh(){
   $('profitPct').textContent=w.profit_percent==null?'Avaliacao incompleta':Number(w.profit_percent).toFixed(2)+'% desde o inicio';
   $('markets').innerHTML=(m||[]).map(x=>`<tr><td>${x.symbol}</td><td>${x.price==null?(x.error||'--'):Number(x.price).toFixed(6)}</td><td class="${signalClass(x.signal)}">${x.signal}</td><td>${x.rsi==null?'--':Number(x.rsi).toFixed(1)}</td></tr>`).join('')||'<tr><td colspan="4">Sem dados</td></tr>';
   $('positions').innerHTML=(w.positions||[]).map(p=>`<tr><td>${p.symbol}</td><td>${Number(p.quantity).toFixed(8)}</td><td>${money(p.cost_usd)}</td><td>${p.current_price==null?'--':Number(p.current_price).toFixed(6)}</td></tr>`).join('')||'<tr><td colspan="4">Nenhuma posicao aberta</td></tr>';
-  $('history').innerHTML=(h.trades||[]).map(t=>`<tr><td>${String(t.created_at||'').replace('T',' ').slice(0,16)}</td><td>${t.symbol||t.asset}</td><td>${t.side}</td><td>${money(t.side==='COMPRA'?(t.net_usd??t.gross_usd):t.net_usd)}</td><td>${money(t.side==='COMPRA'?0:t.pnl)}</td><td>${t.reason}</td></tr>`).join('')||'<tr><td colspan="6">Sem operacoes</td></tr>';
+  $('history').innerHTML=(h.trades||[]).map(t=>`<tr><td>${String(t.created_at||'').replace('T',' ').slice(0,16)}</td><td>${t.symbol||t.asset}</td><td>${t.side}</td><td>${money(t.side==='COMPRA'?(t.net_usd??t.gross_usd):t.net_usd)}</td><td>${money(t.side==='COMPRA'?0:t.realized_pnl_usd??t.pnl)}</td><td>${t.reason}</td></tr>`).join('')||'<tr><td colspan="6">Sem operacoes</td></tr>';
  }catch(e){$('connection').textContent='FALHA DE CONEXAO';$('connection').className='pill bad';$('status').textContent=e.message}
 }
 setButtons(false);$('token').value=token();if(token())validateToken();refresh();setInterval(refresh,15000);
@@ -813,7 +961,7 @@ def backup(x_app_token: Optional[str] = Header(default=None)):
         "live_trades":db_execute("SELECT * FROM live_trades ORDER BY id",fetch="all"),
         "backup_time":now_iso()}
     return JSONResponse(content=jsonable_encoder(data),
-        headers={"Content-Disposition":"attachment; filename=autotrader-v5-1-backup.json"})
+        headers={"Content-Disposition":"attachment; filename=autotrader-v5-1-1-backup.json"})
 
 
 @app.post("/api/reset-simulation")
