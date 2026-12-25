@@ -1,3 +1,4 @@
+
 import os
 import json
 import asyncio
@@ -16,9 +17,13 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
 from adaptive_engine_580 import (
-    ENGINE_VERSION, EngineConfig, detect_regime,
-    evaluate_strategies, adaptive_decision
+    ENGINE_VERSION,
+    EngineConfig,
+    detect_regime,
+    evaluate_strategies,
+    adaptive_decision
 )
+
 
 APP_NAME = "AutoTrader IA"
 APP_VERSION = "5.8.0"
@@ -28,7 +33,9 @@ ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
 INITIAL_CAPITAL_BRL = float(os.getenv("INITIAL_CAPITAL_BRL", "100"))
 FEE_PERCENT = float(os.getenv("FEE_PERCENT", "0.0026"))
-LIVE_FEE_ESTIMATE = float(os.getenv("LIVE_FEE_ESTIMATE", str(FEE_PERCENT)))
+LIVE_FEE_ESTIMATE = float(
+    os.getenv("LIVE_FEE_ESTIMATE", str(FEE_PERCENT))
+)
 
 LIVE_MAX_ORDER_USD = min(
     2.0,
@@ -584,7 +591,10 @@ def initialize_database():
 
     logger.info(
         "Neon conectado; estruturas aditivas; ledger real separado."
-    )def calculate_ema(values, period):
+    )
+
+
+def calculate_ema(values, period):
     if len(values) < period:
         return None
 
@@ -1027,7 +1037,10 @@ async def simulation_monitor():
 
     finally:
         monitor_running = False
-   def read_live_control():
+        logger.info("Monitor finalizado.")
+
+
+def read_live_control():
     return db_execute(
         "SELECT * FROM live_control WHERE id=1",
         fetch="one"
@@ -1486,7 +1499,10 @@ def live_preflight(
         raise HTTPException(
             502,
             "Falha na verificacao somente leitura da Kraken."
-   @app.get("/api/live/status")
+        )
+
+
+@app.get("/api/live/status")
 def live_status(
     x_app_token: Optional[str] = Header(default=None)
 ):
@@ -1756,7 +1772,9 @@ def adaptive_status():
                 VALUES(%s,%s,%s,%s,%s::jsonb)
             """, (
                 asset,
-                regime.get("regime") if isinstance(regime, dict) else str(regime),
+                regime.get("regime")
+                if isinstance(regime, dict)
+                else str(regime),
                 report.get("selected_strategy"),
                 bool(report.get("eligible")),
                 json.dumps(row, default=str)
@@ -1790,4 +1808,4 @@ def adaptive_history():
     return db_execute(
         "SELECT * FROM adaptive_strategy_runs ORDER BY id DESC LIMIT 40",
         fetch="all"
-    )     )     logger.info("Monitor finalizado.")
+    )
