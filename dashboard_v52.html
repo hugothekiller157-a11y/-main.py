@@ -1,10 +1,11 @@
+
 <!doctype html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="theme-color" content="#07111f">
-<title>AutoTrader IA 5.2</title>
+<title>AutoTrader IA 5.3.0</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#07111f;--panel:#0e1b2d;--line:#1d3048;--muted:#8fa3bb;--text:#e8f0fa;--green:#19c78a;--red:#ff5b6e;--blue:#58a6ff}
@@ -31,7 +32,7 @@ button:disabled{opacity:.4}button.primary{background:#087f5b}button.danger{backg
 </head>
 <body><main>
 <header class="top">
- <div><h1>AutoTrader <span style="color:var(--green)">IA</span></h1><div class="sub">VERSÃO 5.2.0 · KRAKEN SPOT · USD</div></div>
+ <div><h1>AutoTrader <span style="color:var(--green)">IA</span></h1><div class="sub">VERSÃO 5.3.0 · KRAKEN SPOT · USD</div></div>
  <span class="pill" id="connection">CONECTANDO</span>
 </header>
 
@@ -86,17 +87,28 @@ button:disabled{opacity:.4}button.primary{background:#087f5b}button.danger{backg
 const $=id=>document.getElementById(id);
 let chart=null,candleSeries=null,volumeSeries=null,chartReady=false;
 const token=()=>sessionStorage.getItem('autotrader52_token')||'';
-const money=v=>v==null?'--':Number(v).toFixed(4)+' USD';
-function setMessage(t,kind='warn'){ $('message').textContent=t; $('message').className=kind; }
+const money=v=>v==null||!Number.isFinite(Number(v))?'--':Number(v).toFixed(4)+' USD';
+
+function setMessage(t,kind='warn'){
+ $('message').textContent=t;
+ $('message').className=kind;
+}
+
 async function api(path,method='GET'){
- const headers={}; if(token()) headers['X-App-Token']=token();
+ const headers={};
+ if(token())headers['X-App-Token']=token();
  const r=await fetch(path,{method,headers});
- let d={}; try{d=await r.json()}catch(e){}
- if(!r.ok) throw new Error(d.detail||('HTTP '+r.status));
+ let d={};
+ try{d=await r.json()}catch(e){}
+ if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));
  return d;
 }
+
 function initChart(){
- if(typeof LightweightCharts==='undefined'){ $('chartMessage').textContent='Biblioteca do gráfico indisponível. Verifique a conexão.';return; }
+ if(typeof LightweightCharts==='undefined'){
+  $('chartMessage').textContent='Biblioteca do gráfico indisponível. Verifique a conexão.';
+  return;
+ }
  const el=$('chart');
  chart=LightweightCharts.createChart(el,{
   width:el.clientWidth,height:el.clientHeight,
@@ -119,48 +131,201 @@ function initChart(){
  });
  chart.priceScale('volume').applyOptions({scaleMargins:{top:0.82,bottom:0}});
  chartReady=true;
- new ResizeObserver(()=>{if(chart)chart.applyOptions({width:el.clientWidth,height:el.clientHeight})}).observe(el);
+ if(typeof ResizeObserver!=='undefined'){
+  new ResizeObserver(()=>{
+   if(chart)chart.applyOptions({width:el.clientWidth,height:el.clientHeight});
+  }).observe(el);
+ }
 }
+
+/* Normaliza tanto objetos da API como arrays OHLCV. */
+function normalizeCandle(c){
+ const rawTime=Array.isArray(c)?c[0]:(c.time??c.timestamp??c.t);
+ let time;
+ if(typeof rawTime==='string'&&!/^\d+(\.\d+)?$/.test(rawTime)){
+  time=Math.floor(Date.parse(rawTime)/1000);
+ }else{
+  const n=Number(rawTime);
+  time=Math.floor(n>1e12?n/1000:n);
+ }
+ const open=Number(Array.isArray(c)?c[1]:c.open);
+ const high=Number(Array.isArray(c)?c[2]:c.high);
+ const low=Number(Array.isArray(c)?c[3]:c.low);
+ const close=Number(Array.isArray(c)?c[4]:c.close);
+ const volume=Number(Array.isArray(c)?c[5]:(c.volume??c.vol??0));
+
+ if(!Number.isFinite(time)||time<=0||
+    ![open,high,low,close].every(Number.isFinite))return null;
+
+ return {
+  time,open,high,low,close,
+  volume:Number.isFinite(volume)?volume:0
+ };
+}
+
 async function loadCandles(){
  if(!chartReady)initChart();
  if(!chartReady)return;
- const asset=$('asset').value,tf=$('timeframe').value;
+
+ const asset=$('asset').value;
+ const tf=$('timeframe').value;
  $('chartMessage').textContent='Buscando '+asset+'/USD · '+tf+'...';
+
  try{
-  const data=await api(`/api/candles/${encodeURIComponent(asset)}?timeframe=${encodeURIComponent(tf)}&limit=240`);
-  if(!data.candles||!data.candles.length)throw new Error('A Kraken não retornou candles.');
-  const candles=data.candles.map(c=>({time:Math.floor(c[0]/1000),open:+c[1],high:+c[2],low:+c[3],close:+c[4]}));
-  const volumes=data.candles.map(c=>({time:Math.floor(c[0]/1000),value:+c[5],color:+c[4]>=+c[1]?'rgba(25,199,138,.35)':'rgba(255,91,110,.35)'}));
-  candleSeries.setData(candles);volumeSeries.setData(volumes);chart.timeScale().fitContent();
+  const data=await api(
+   `/api/candles/${encodeURIComponent(asset)}?timeframe=${encodeURIComponent(tf)}&limit=240`
+  );
+
+  if(!Array.isArray(data.candles)||!data.candles.length){
+   throw new Error('A Kraken não retornou candles.');
+  }
+
+  const normalized=data.candles.map(normalizeCandle).filter(Boolean);
+  const byTime=new Map(normalized.map(c=>[c.time,c]));
+  const candles=[...byTime.values()].sort((a,b)=>a.time-b.time);
+
+  if(!candles.length){
+   throw new Error('A API retornou candles em formato inválido.');
+  }
+
+  const chartCandles=candles.map(({time,open,high,low,close})=>({
+   time,open,high,low,close
+  }));
+
+  const volumes=candles.map(c=>({
+   time:c.time,
+   value:Math.max(0,c.volume),
+   color:c.close>=c.open
+    ?'rgba(25,199,138,.35)'
+    :'rgba(255,91,110,.35)'
+  }));
+
+  candleSeries.setData(chartCandles);
+  volumeSeries.setData(volumes);
+  chart.timeScale().fitContent();
+
   const last=candles[candles.length-1];
-  $('chartMessage').textContent=`${data.symbol} · ${data.timeframe} · ${candles.length} candles · Último fechamento: ${last.close}`;
- }catch(e){$('chartMessage').textContent='Não foi possível carregar candles: '+e.message}
+  $('chartMessage').textContent=
+   `${data.symbol||asset+'/USD'} · ${data.timeframe||tf} · ${candles.length} candles · Último fechamento: ${last.close.toLocaleString('en-US',{maximumFractionDigits:8})} USD`;
+
+ }catch(e){
+  $('chartMessage').textContent='Não foi possível carregar candles: '+e.message;
+ }
 }
+
 async function refresh(){
  try{
-  const [s,w,m,h]=await Promise.all([api('/api/status'),api('/api/simulation'),api('/api/markets'),api('/api/history')]);
-  $('connection').textContent='SERVIDOR ONLINE';$('connection').className='pill good';
-  $('cash').textContent=money(w.cash_usd);$('equity').textContent=money(w.equity_usd);$('profit').textContent=money(w.profit_usd);
+  const [s,w,m,h]=await Promise.all([
+   api('/api/status'),
+   api('/api/simulation'),
+   api('/api/markets'),
+   api('/api/history')
+  ]);
+
+  $('connection').textContent='SERVIDOR ONLINE';
+  $('connection').className='pill good';
+
+  $('cash').textContent=money(w.cash_usd);
+  $('equity').textContent=money(w.equity_usd);
+  $('profit').textContent=money(w.profit_usd);
   $('profit').className='value '+(Number(w.profit_usd)>=0?'good':'bad');
-  $('botstate').textContent=s.simulation_running?'ATIVO':'PARADO';$('botstate').className='value '+(s.simulation_running?'good':'warn');
-  $('markets').innerHTML=(m||[]).map(x=>`<tr><td>${esc(x.symbol)}</td><td>${x.price==null?esc(x.error||'--'):Number(x.price).toFixed(6)}</td><td class="${x.signal==='COMPRA'?'good':x.signal==='VENDA'?'bad':'warn'}">${esc(x.signal||'--')}</td><td>${x.rsi==null?'--':Number(x.rsi).toFixed(1)}</td></tr>`).join('')||'<tr><td colspan="4">Sem dados</td></tr>';
-  $('positions').innerHTML=(w.positions||[]).map(p=>`<tr><td>${esc(p.symbol)}</td><td>${Number(p.quantity).toFixed(8)}</td><td>${money(p.cost_usd)}</td><td>${p.current_price==null?'--':Number(p.current_price).toFixed(6)}</td></tr>`).join('')||'<tr><td colspan="4">Nenhuma posição aberta</td></tr>';
-  $('history').innerHTML=(h.trades||[]).map(t=>`<tr><td>${esc(String(t.created_at||'').replace('T',' ').slice(0,16))}</td><td>${esc(t.symbol||t.asset)}</td><td>${esc(t.side)}</td><td>${money(t.side==='COMPRA'?(t.net_usd??t.gross_usd):t.net_usd)}</td><td>${money(t.side==='COMPRA'?0:(t.realized_pnl_usd??t.pnl))}</td><td>${esc(t.reason)}</td></tr>`).join('')||'<tr><td colspan="6">Sem operações</td></tr>';
- }catch(e){$('connection').textContent='FALHA DE CONEXÃO';$('connection').className='pill bad';$('botstate').textContent='--'}
+
+  $('botstate').textContent=s.simulation_running?'ATIVO':'PARADO';
+  $('botstate').className='value '+(s.simulation_running?'good':'warn');
+
+  $('markets').innerHTML=(m||[]).map(x=>`
+   <tr>
+    <td>${esc(x.symbol)}</td>
+    <td>${x.price==null?esc(x.error||'--'):Number(x.price).toFixed(6)}</td>
+    <td class="${x.signal==='COMPRA'?'good':x.signal==='VENDA'?'bad':'warn'}">${esc(x.signal||'--')}</td>
+    <td>${x.rsi==null?'--':Number(x.rsi).toFixed(1)}</td>
+   </tr>
+  `).join('')||'<tr><td colspan="4">Sem dados</td></tr>';
+
+  $('positions').innerHTML=(w.positions||[]).map(p=>`
+   <tr>
+    <td>${esc(p.symbol)}</td>
+    <td>${Number(p.quantity).toFixed(8)}</td>
+    <td>${money(p.cost_usd)}</td>
+    <td>${p.current_price==null?'--':Number(p.current_price).toFixed(6)}</td>
+   </tr>
+  `).join('')||'<tr><td colspan="4">Nenhuma posição aberta</td></tr>';
+
+  $('history').innerHTML=(h.trades||[]).map(t=>`
+   <tr>
+    <td>${esc(String(t.created_at||'').replace('T',' ').slice(0,16))}</td>
+    <td>${esc(t.symbol||t.asset)}</td>
+    <td>${esc(t.side)}</td>
+    <td>${money(t.side==='COMPRA'?(t.net_usd??t.gross_usd):t.net_usd)}</td>
+    <td>${money(t.side==='COMPRA'?0:(t.realized_pnl_usd??t.pnl))}</td>
+    <td>${esc(t.reason)}</td>
+   </tr>
+  `).join('')||'<tr><td colspan="6">Sem operações</td></tr>';
+
+ }catch(e){
+  $('connection').textContent='FALHA DE CONEXÃO';
+  $('connection').className='pill bad';
+  $('botstate').textContent='--';
+ }
 }
-function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+function esc(v){
+ return String(v??'').replace(/[&<>"']/g,c=>({
+  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+ }[c]));
+}
+
 async function validate(){
- try{await api('/api/live/status');setMessage('Token validado. Comandos de simulação liberados.','good');['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=false)}
- catch(e){setMessage(e.message,'bad');['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true)}
+ try{
+  await api('/api/live/status');
+  setMessage('Token validado. Comandos de simulação liberados.','good');
+  ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=false);
+ }catch(e){
+  setMessage(e.message,'bad');
+  ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true);
+ }
 }
+
 async function act(path){
- try{setMessage('Executando comando...');const d=await api(path,'POST');setMessage(d.status||'Comando concluído','good');await refresh()}
- catch(e){setMessage(e.message,'bad')}
+ try{
+  setMessage('Executando comando...');
+  const d=await api(path,'POST');
+  setMessage(d.status||'Comando concluído','good');
+  await refresh();
+ }catch(e){
+  setMessage(e.message,'bad');
+ }
 }
-$('validate').onclick=()=>{const t=$('token').value.trim();if(!t){setMessage('Informe o APP_TOKEN.');return}sessionStorage.setItem('autotrader52_token',t);validate()};
-$('clearToken').onclick=()=>{sessionStorage.removeItem('autotrader52_token');$('token').value='';['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true);setMessage('Token removido desta sessão.')};
-$('startBtn').onclick=()=>act('/api/start');$('stopBtn').onclick=()=>act('/api/stop');$('scanBtn').onclick=()=>act('/api/scan');
-$('asset').onchange=loadCandles;$('timeframe').onchange=loadCandles;$('reloadChart').onclick=loadCandles;
-$('token').value=token();if(token())validate();
-initChart();loadCandles();refresh();setInterval(refresh,15000);setInterval(loadCandles,60000);
-</script></body></html>
+
+$('validate').onclick=()=>{
+ const t=$('token').value.trim();
+ if(!t){setMessage('Informe o APP_TOKEN.');return}
+ sessionStorage.setItem('autotrader52_token',t);
+ validate();
+};
+
+$('clearToken').onclick=()=>{
+ sessionStorage.removeItem('autotrader52_token');
+ $('token').value='';
+ ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true);
+ setMessage('Token removido desta sessão.');
+};
+
+$('startBtn').onclick=()=>act('/api/start');
+$('stopBtn').onclick=()=>act('/api/stop');
+$('scanBtn').onclick=()=>act('/api/scan');
+$('asset').onchange=loadCandles;
+$('timeframe').onchange=loadCandles;
+$('reloadChart').onclick=loadCandles;
+
+$('token').value=token();
+if(token())validate();
+
+initChart();
+loadCandles();
+refresh();
+setInterval(refresh,15000);
+setInterval(loadCandles,60000);
+</script>
+</body>
+</html>
