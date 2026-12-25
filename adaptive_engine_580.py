@@ -290,7 +290,8 @@ def detect_regime(candles):
         "confidence": round(confidence, 4),
         "volatility": round(volatility, 6),
         "trend_strength": round(trend_strength, 6)
-    }def generate_strategy_signals(candles):
+    }
+    def generate_strategy_signals(candles):
     data = _normalize_candles(candles)
 
     count = len(data)
