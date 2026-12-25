@@ -1,6 +1,5 @@
-
 """
-AutoTrader IA 5.6.0 — Motor Adaptativo
+AutoTrader IA 5.7.0 — Motor Adaptativo
 Módulo independente de análise e simulação.
 
 - Não envia ordens.
@@ -8,9 +7,10 @@ Módulo independente de análise e simulação.
 - Não altera saldos.
 - Não habilita operações reais.
 - Backtest long-only, sem alavancagem.
-- Sinais calculados sem utilizar candles futuros.
+- Sinais sem utilização de candles futuros.
 - Stops e alvos avaliados com OHLC.
-- Validação walk-forward em três períodos.
+- Validação walk-forward com aquecimento histórico.
+- Diagnóstico detalhado de estratégias reprovadas.
 """
 
 from __future__ import annotations
@@ -21,9 +21,10 @@ from typing import Any, Dict, List, Optional, Sequence
 import math
 
 
-ENGINE_VERSION = "5.6.0"
+ENGINE_VERSION = "5.7.0"
 MIN_CANDLES = 180
 MIN_TEST_CANDLES = 60
+INDICATOR_WARMUP = 50
 
 
 @dataclass
@@ -59,10 +60,15 @@ def _validate_config(cfg: EngineConfig) -> None:
         raise ValueError("slippage_rate inválida.")
 
     if cfg.min_backtest_trades < 1:
-        raise ValueError("min_backtest_trades deve ser positivo.")
+        raise ValueError(
+            "min_backtest_trades deve ser positivo."
+        )
 
     if not 0 < cfg.max_drawdown_limit < 1:
         raise ValueError("max_drawdown_limit inválido.")
+
+    if not 0 <= cfg.min_expectancy < 1:
+        raise ValueError("min_expectancy inválido.")
 
     if not 0 < cfg.stop_loss_pct < 1:
         raise ValueError("stop_loss_pct inválido.")
@@ -74,13 +80,18 @@ def _validate_config(cfg: EngineConfig) -> None:
         raise ValueError("test_fraction inválido.")
 
     if cfg.walk_forward_folds < 2:
-        raise ValueError("São necessárias pelo menos 2 janelas.")
+        raise ValueError(
+            "São necessárias pelo menos 2 janelas."
+        )
 
     if cfg.min_fold_candles < 10:
         raise ValueError("min_fold_candles inválido.")
 
     if cfg.min_test_candles < 1:
         raise ValueError("min_test_candles inválido.")
+
+    if not 0 <= cfg.max_parameter_step <= 1:
+        raise ValueError("max_parameter_step inválido.")
 
 
 def _normalize_candles(
@@ -347,30 +358,35 @@ def detect_regime(
 
 
 # ============================================================
-# SINAIS
+# GERAÇÃO DE SINAIS
 # ============================================================
 
 def generate_strategy_signals(
     candles: Sequence[dict],
 ) -> Dict[str, List[int]]:
     """
-    1 = compra
-    -1 = saída
-    0 = neutro
+    1 = entrada compradora.
+    -1 = saída.
+    0 = neutro.
 
-    Os sinais usam somente dados disponíveis
-    até o fechamento de cada candle.
+    Os sinais são calculados somente com dados
+    disponíveis até o fechamento de cada candle.
+
+    As estratégias usam cruzamentos para evitar
+    repetir sinais de compra em candles consecutivos.
     """
 
     data = _normalize_candles(candles)
     closes = [c["close"] for c in data]
 
+    empty = {
+        "trend": [],
+        "mean_reversion": [],
+        "breakout": [],
+    }
+
     if len(closes) < MIN_CANDLES:
-        return {
-            "trend": [],
-            "mean_reversion": [],
-            "breakout": [],
-        }
+        return empty
 
     ema9 = _ema(closes, 9)
     ema21 = _ema(closes, 21)
@@ -381,19 +397,69 @@ def generate_strategy_signals(
     revert = [0] * len(closes)
     breakout = [0] * len(closes)
 
+    trend_state = False
+    revert_state = False
+    breakout_state = False
+
     for i in range(50, len(closes)):
 
-        if ema9[i] > ema21[i] and closes[i] > ema50[i]:
+        # ----------------------------------------------------
+        # TENDÊNCIA
+        # Entrada no cruzamento positivo da EMA9 com EMA21.
+        # Saída no cruzamento negativo ou perda da EMA50.
+        # ----------------------------------------------------
+
+        trend_entry = (
+            ema9[i] > ema21[i]
+            and ema9[i - 1] <= ema21[i - 1]
+            and closes[i] > ema50[i]
+        )
+
+        trend_exit = (
+            (
+                ema9[i] < ema21[i]
+                and ema9[i - 1] >= ema21[i - 1]
+            )
+            or closes[i] < ema50[i]
+        )
+
+        if not trend_state and trend_entry:
             trend[i] = 1
+            trend_state = True
 
-        elif ema9[i] < ema21[i] and closes[i] < ema50[i]:
+        elif trend_state and trend_exit:
             trend[i] = -1
+            trend_state = False
 
-        if rsi[i] <= 28:
+        # ----------------------------------------------------
+        # REVERSÃO À MÉDIA
+        # Entrada quando RSI cruza para baixo de 28.
+        # Saída quando RSI recupera 50.
+        # ----------------------------------------------------
+
+        revert_entry = (
+            rsi[i] <= 28
+            and rsi[i - 1] > 28
+        )
+
+        revert_exit = (
+            rsi[i] >= 50
+            and rsi[i - 1] < 50
+        )
+
+        if not revert_state and revert_entry:
             revert[i] = 1
+            revert_state = True
 
-        elif rsi[i] >= 72:
+        elif revert_state and revert_exit:
             revert[i] = -1
+            revert_state = False
+
+        # ----------------------------------------------------
+        # ROMPIMENTO
+        # Entrada quando fecha acima da máxima anterior.
+        # Saída quando fecha abaixo da mínima anterior.
+        # ----------------------------------------------------
 
         previous = closes[max(0, i - 20):i]
 
@@ -401,11 +467,22 @@ def generate_strategy_signals(
             previous_high = max(previous)
             previous_low = min(previous)
 
-            if closes[i] > previous_high:
-                breakout[i] = 1
+            breakout_entry = (
+                closes[i] > previous_high
+                and closes[i - 1] <= previous_high
+            )
 
-            elif closes[i] < previous_low:
+            breakout_exit = (
+                closes[i] < previous_low
+            )
+
+            if not breakout_state and breakout_entry:
+                breakout[i] = 1
+                breakout_state = True
+
+            elif breakout_state and breakout_exit:
                 breakout[i] = -1
+                breakout_state = False
 
     return {
         "trend": trend,
@@ -427,11 +504,11 @@ def _intrabar_exit(
     Retorna preço de saída antes de taxas e slippage.
 
     Se stop e alvo forem atingidos no mesmo candle,
-    assume o stop primeiro, de forma conservadora.
+    assume o stop primeiro.
 
     Gaps:
-    - Stop: usa a abertura se ela estiver abaixo do stop.
-    - Alvo: usa a abertura se ela estiver acima do alvo.
+    - Stop: usa abertura se estiver abaixo do stop.
+    - Alvo: usa abertura se estiver acima do alvo.
     """
 
     stop_price = (
@@ -474,13 +551,11 @@ def backtest_strategy(
     - Entrada no próximo open.
     - Saída por sinal no próximo open.
     - Stop e alvo avaliados por OHLC.
-    - Se stop e alvo ocorrerem no mesmo candle,
-      o stop tem prioridade.
+    - Stop tem prioridade sobre alvo no mesmo candle.
     - Taxas e slippage nas duas pontas.
     - Uma posição por vez.
     - Sem alavancagem.
-    - Patrimônio marcado a mercado sem
-      descontar taxas repetidamente.
+    - Patrimônio marcado a mercado.
     """
 
     cfg = config or EngineConfig()
@@ -510,7 +585,7 @@ def backtest_strategy(
             "reason": "sinal_invalido",
         }
 
-    if len(data) < start_index + 3:
+    if start_index < 0 or len(data) < start_index + 3:
         return {
             "valid": False,
             "reason": "dados_insuficientes",
@@ -528,7 +603,10 @@ def backtest_strategy(
     slippage = cfg.slippage_rate
 
     def close_position(raw_price: float) -> None:
-        nonlocal cash, quantity, entry_price, entry_equity
+        nonlocal cash
+        nonlocal quantity
+        nonlocal entry_price
+        nonlocal entry_equity
 
         sell_price = raw_price * (1.0 - slippage)
 
@@ -555,8 +633,7 @@ def backtest_strategy(
         candle = data[i + 1]
         execution_open = candle["open"]
 
-        # A posição que já estava aberta pode sair
-        # por stop, alvo ou sinal de saída.
+        # Gerencia posição existente.
         if quantity > 0:
 
             intrabar_price = _intrabar_exit(
@@ -571,12 +648,14 @@ def backtest_strategy(
             elif signals[i] < 0:
                 close_position(execution_open)
 
-        # Entrada no próximo open após sinal de compra.
+        # Entrada no próximo candle após sinal.
         if quantity == 0 and signals[i] > 0 and cash > 0:
 
             entry_equity = cash
 
-            buy_price = execution_open * (1.0 + slippage)
+            buy_price = (
+                execution_open * (1.0 + slippage)
+            )
 
             quantity = (
                 cash * (1.0 - fee) / buy_price
@@ -585,8 +664,7 @@ def backtest_strategy(
             entry_price = buy_price
             cash = 0.0
 
-            # A entrada também pode sofrer stop ou alvo
-            # dentro do candle em que foi executada.
+            # Verifica stop/alvo no candle da entrada.
             intrabar_price = _intrabar_exit(
                 candle,
                 entry_price,
@@ -597,8 +675,6 @@ def backtest_strategy(
                 close_position(intrabar_price)
 
         # Patrimônio estimado de liquidação.
-        # Custos de saída são estimados uma vez no valor
-        # marcado, não debitados do saldo a cada candle.
         if quantity > 0:
             marked_equity = (
                 quantity
@@ -741,11 +817,23 @@ def _walk_forward_evaluation(
         start=1,
     ):
 
+        # Mantém candles anteriores como aquecimento
+        # dos indicadores, sem contar operações anteriores.
+        warmup_start = max(
+            0,
+            begin - INDICATOR_WARMUP,
+        )
+
+        fold_candles = candles[warmup_start:end]
+        fold_signals = signals[warmup_start:end]
+
+        local_start = begin - warmup_start
+
         fold_report = backtest_strategy(
-            candles[begin:end],
-            signals[begin:end],
+            fold_candles,
+            fold_signals,
             config,
-            start_index=0,
+            start_index=local_start,
         )
 
         if not fold_report.get("valid"):
@@ -799,8 +887,6 @@ def _walk_forward_evaluation(
         if all_returns else None
     )
 
-    # Cada janela é reiniciada com capital 1.0.
-    # O retorno combinado encadeia os resultados das janelas.
     combined_equity = 1.0
 
     for fold in fold_reports:
@@ -810,12 +896,33 @@ def _walk_forward_evaluation(
 
     total_trades = len(all_returns)
 
+    positive_folds = sum(
+        1
+        for fold in fold_reports
+        if fold["return_pct"] > 0
+    )
+
+    folds_with_trades = sum(
+        1
+        for fold in fold_reports
+        if fold["trades"] > 0
+    )
+
+    consistency_pct = (
+        positive_folds / len(fold_reports) * 100
+    )
+
     return {
         "valid": True,
         "method": "walk_forward",
         "folds": fold_reports,
         "fold_count": len(fold_reports),
         "trades": total_trades,
+        "positive_folds": positive_folds,
+        "folds_with_trades": folds_with_trades,
+        "fold_consistency_pct": round(
+            consistency_pct, 2
+        ),
         "return_pct": round(
             (combined_equity - 1.0) * 100, 4
         ),
@@ -841,6 +948,84 @@ def _walk_forward_evaluation(
         "slippage_included": True,
         "leverage": False,
     }
+
+
+# ============================================================
+# DIAGNÓSTICO E RANKING
+# ============================================================
+
+def _rejection_reasons(
+    report: Dict[str, Any],
+    config: EngineConfig,
+) -> List[str]:
+
+    reasons = []
+
+    if not report.get("valid"):
+        return [
+            report.get(
+                "reason",
+                "backtest_invalido",
+            )
+        ]
+
+    trades = report.get("trades", 0)
+
+    if trades < config.min_backtest_trades:
+        reasons.append("operacoes_insuficientes")
+
+    drawdown = (
+        report.get("max_drawdown_pct", 100) / 100
+    )
+
+    if drawdown > config.max_drawdown_limit:
+        reasons.append("drawdown_acima_do_limite")
+
+    expectancy = report.get("expectancy_pct")
+
+    if expectancy is None:
+        reasons.append("expectativa_indisponivel")
+
+    elif expectancy / 100.0 <= config.min_expectancy:
+        reasons.append("expectativa_nao_positiva")
+
+    positive_folds = report.get("positive_folds", 0)
+
+    if positive_folds < 2:
+        reasons.append("inconsistencia_entre_janelas")
+
+    if report.get("folds_with_trades", 0) < 2:
+        reasons.append("operacoes_concentradas_em_poucas_janelas")
+
+    return reasons
+
+
+def _strategy_score(
+    report: Dict[str, Any],
+) -> float:
+
+    if not report.get("valid"):
+        return -999.0
+
+    expectancy = report.get("expectancy_pct")
+
+    if expectancy is None:
+        expectancy = -100.0
+
+    drawdown = report.get("max_drawdown_pct", 100.0)
+    consistency = report.get("fold_consistency_pct", 0.0)
+    trades = report.get("trades", 0)
+
+    # Pontuação para ranking informativo.
+    # Não substitui os critérios obrigatórios de aprovação.
+    score = (
+        expectancy * 1.0
+        + consistency * 0.03
+        - drawdown * 0.20
+        + min(trades, 30) * 0.02
+    )
+
+    return round(score, 4)
 
 
 # ============================================================
@@ -889,61 +1074,44 @@ def evaluate_strategies(
     reports = {}
 
     for name, signals in all_signals.items():
-        reports[name] = _walk_forward_evaluation(
+
+        report = _walk_forward_evaluation(
             data,
             signals,
             cfg,
         )
 
-    eligible = []
-
-    for name, report in reports.items():
-
-        if not report.get("valid"):
-            continue
-
-        trades = report.get("trades", 0)
-
-        drawdown = (
-            report.get("max_drawdown_pct", 100) / 100
+        reasons = _rejection_reasons(
+            report,
+            cfg,
         )
 
-        expectancy = report.get("expectancy_pct")
-
-        if expectancy is None:
-            continue
-
-        expectancy_fraction = expectancy / 100.0
-
-        enough_trades = (
-            trades >= cfg.min_backtest_trades
+        report["rejection_reasons"] = reasons
+        report["eligible"] = (
+            report.get("valid", False)
+            and len(reasons) == 0
         )
 
-        acceptable_drawdown = (
-            drawdown <= cfg.max_drawdown_limit
-        )
+        report["score"] = _strategy_score(report)
 
-        positive_expectancy = (
-            expectancy_fraction > cfg.min_expectancy
-        )
+        reports[name] = report
 
-        # Exige também resultado positivo em pelo
-        # menos duas janelas walk-forward.
-        positive_folds = sum(
-            1
-            for fold in report.get("folds", [])
-            if fold["return_pct"] > 0
-        )
+    ranked = sorted(
+        reports.items(),
+        key=lambda item: (
+            item[1].get("score", -999),
+            item[1].get("expectancy_pct") or -999,
+            -item[1].get("max_drawdown_pct", 100),
+            item[1].get("trades", 0),
+        ),
+        reverse=True,
+    )
 
-        consistent_folds = positive_folds >= 2
-
-        if (
-            enough_trades
-            and acceptable_drawdown
-            and positive_expectancy
-            and consistent_folds
-        ):
-            eligible.append((name, report))
+    eligible = [
+        (name, report)
+        for name, report in reports.items()
+        if report.get("eligible")
+    ]
 
     eligible.sort(
         key=lambda item: (
@@ -960,11 +1128,40 @@ def evaluate_strategies(
         else "sem_estrategia_validada"
     )
 
+    best_candidate = (
+        ranked[0][0]
+        if ranked and ranked[0][1].get("valid")
+        else None
+    )
+
+    ranking = [
+        {
+            "strategy": name,
+            "score": report.get("score"),
+            "eligible": report.get("eligible", False),
+            "trades": report.get("trades", 0),
+            "return_pct": report.get("return_pct"),
+            "expectancy_pct": report.get("expectancy_pct"),
+            "max_drawdown_pct": report.get(
+                "max_drawdown_pct"
+            ),
+            "fold_consistency_pct": report.get(
+                "fold_consistency_pct"
+            ),
+            "rejection_reasons": report.get(
+                "rejection_reasons", []
+            ),
+        }
+        for name, report in ranked
+    ]
+
     return {
         "engine_version": ENGINE_VERSION,
         "eligible": bool(eligible),
         "selected_strategy": selected,
+        "best_candidate": best_candidate,
         "regime": detect_regime(data),
+        "ranking": ranking,
         "reports": reports,
         "validation": {
             "method": "walk_forward",
@@ -972,6 +1169,7 @@ def evaluate_strategies(
             "walk_forward_folds": cfg.walk_forward_folds,
             "minimum_fold_candles": cfg.min_fold_candles,
             "minimum_test_candles": cfg.min_test_candles,
+            "indicator_warmup_candles": INDICATOR_WARMUP,
             "minimum_trades": cfg.min_backtest_trades,
             "maximum_drawdown_pct": (
                 cfg.max_drawdown_limit * 100
@@ -980,6 +1178,7 @@ def evaluate_strategies(
                 cfg.min_expectancy * 100
             ),
             "requires_two_positive_folds": True,
+            "requires_trades_in_two_folds": True,
             "fees_included": True,
             "slippage_included": True,
             "leverage": False,
@@ -987,6 +1186,7 @@ def evaluate_strategies(
         "warning": (
             "Backtest historico nao garante resultado futuro. "
             "Walk-forward nao elimina riscos de sobreajuste. "
+            "Ranking nao significa aprovacao para operar. "
             "Use somente em simulacao."
         ),
     }
@@ -1002,13 +1202,16 @@ def adaptive_decision(
 ) -> Dict[str, Any]:
     """
     Só considera uma estratégia se ela passar
-    pelos critérios de validação.
+    por todos os critérios de validação.
 
     Esta função apenas analisa sinais.
     Não executa operações.
     """
 
-    report = evaluate_strategies(candles, config)
+    report = evaluate_strategies(
+        candles,
+        config,
+    )
 
     if not report.get("eligible"):
         return {
@@ -1018,6 +1221,7 @@ def adaptive_decision(
                 "reason",
                 "nenhuma_estrategia_aprovada",
             ),
+            "best_candidate": report.get("best_candidate"),
             "report": report,
         }
 
