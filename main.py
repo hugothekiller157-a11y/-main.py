@@ -2332,3 +2332,87 @@ def old_order():
         status_code=403,
         detail="Rota antiga bloqueada. Use somente as rotas /api/live autenticadas."
     )
+# =========================================================
+# AUTOTRADER IA 5.2 - PAINEL E CANDLES PROFISSIONAIS
+# =========================================================
+
+@app.get("/app52", response_class=HTMLResponse)
+def home_v52():
+    dashboard_path = os.path.join(
+        os.path.dirname(__file__),
+        "dashboard_v52.html"
+    )
+
+    try:
+        with open(dashboard_path, "r", encoding="utf-8") as f:
+            return HTMLResponse(f.read())
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail="Painel AutoTrader IA 5.2 não encontrado."
+        )
+
+
+@app.get("/api/candles/{asset}")
+def get_candles(
+    asset: str,
+    timeframe: str = "15m",
+    limit: int = 200
+):
+    asset = asset.upper().strip()
+
+    allowed_timeframes = [
+        "5m", "15m", "1h", "4h", "1d"
+    ]
+
+    if asset not in ASSETS:
+        raise HTTPException(
+            status_code=400,
+            detail="Ativo não permitido."
+        )
+
+    if timeframe not in allowed_timeframes:
+        raise HTTPException(
+            status_code=400,
+            detail="Período gráfico não permitido."
+        )
+
+    limit = max(30, min(limit, 500))
+
+    try:
+        candles = public_exchange.fetch_ohlcv(
+            symbol_for(asset),
+            timeframe=timeframe,
+            limit=limit
+        )
+
+        return {
+            "asset": asset,
+            "symbol": symbol_for(asset),
+            "timeframe": timeframe,
+            "count": len(candles),
+            "candles": [
+                {
+                    "time": int(c[0] / 1000),
+                    "open": float(c[1]),
+                    "high": float(c[2]),
+                    "low": float(c[3]),
+                    "close": float(c[4]),
+                    "volume": float(c[5])
+                }
+                for c in candles
+            ],
+            "source": "Kraken",
+            "time": now_iso()
+        }
+
+    except Exception as exc:
+        logger.exception(
+            "Erro ao buscar candles de %s",
+            asset
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Falha ao consultar candles da Kraken: {exc}"
+        )
