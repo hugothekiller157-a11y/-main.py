@@ -26,7 +26,7 @@ from adaptive_engine_580 import (
     adaptive_decision
 )
 
-# INTEGRACAO DRY-RUN: modulo isolado, sem execucao de ordens reais.
+# DRY-RUN isolado: sem execucao de ordens reais.
 from dry_run_engine import (
     router as dry_run_router,
     initialize_dry_run_database
@@ -34,7 +34,7 @@ from dry_run_engine import (
 
 
 APP_NAME = "AutoTrader IA"
-APP_VERSION = "5.8.0"
+APP_VERSION = "5.8.1"
 QUOTE = "USD"
 ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 
@@ -129,6 +129,26 @@ def sanitize_json(value):
         ]
 
     return value
+
+
+def normalize_adaptive_action(action):
+    """
+    Converte as acoes do motor adaptativo para
+    os nomes utilizados pelo simulador principal.
+    """
+    value = str(action or "").strip().upper()
+
+    mapping = {
+        "BUY": "COMPRA",
+        "COMPRA": "COMPRA",
+        "SELL": "VENDA",
+        "VENDA": "VENDA",
+        "NEUTRAL": "NEUTRO",
+        "NEUTRO": "NEUTRO",
+        "HOLD": "NEUTRO"
+    }
+
+    return mapping.get(value, "NEUTRO")
 
 
 def symbol_for(asset):
@@ -240,7 +260,7 @@ def get_usd_brl():
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AutoTraderIA/5.8.0"}
+                headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
             )
 
             with urllib.request.urlopen(req, timeout=10) as response:
@@ -460,7 +480,6 @@ def initialize_database():
             "DATABASE_URL nao configurada."
         )
 
-    # Pool com verificacao de conexao e reciclagem de conexoes antigas.
     pool = ConnectionPool(
         conninfo=DATABASE_URL,
         min_size=1,
@@ -474,7 +493,6 @@ def initialize_database():
         open=True
     )
 
-    # Aguarda o pool estar pronto antes de iniciar as rotas.
     pool.wait(timeout=30)
 
     statements = [
@@ -711,6 +729,9 @@ def fetch_closed_candles(asset, timeframe=None, limit=230):
 
     return [
         {
+            # Kraken/CCXT fornece timestamp em milissegundos.
+            # O motor adaptativo recebe time em segundos.
+            "time": int(c[0] / 1000),
             "timestamp": int(c[0]),
             "open": float(c[1]),
             "high": float(c[2]),
@@ -753,8 +774,13 @@ def analyze_market(asset):
         EngineConfig(fee_rate=FEE_PERCENT)
     )
 
-    if adaptive.get("report", {}).get("eligible"):
-        signal = adaptive["action"]
+    adaptive_report = adaptive.get("report", {})
+    adaptive_eligible = bool(adaptive_report.get("eligible"))
+
+    if adaptive_eligible:
+        signal = normalize_adaptive_action(
+            adaptive.get("action")
+        )
 
     return {
         "asset": asset,
@@ -768,12 +794,16 @@ def analyze_market(asset):
         "adaptive": {
             "engine_version": ENGINE_VERSION,
             "action": adaptive.get("action"),
+            "normalized_action": (
+                normalize_adaptive_action(adaptive.get("action"))
+                if adaptive_eligible else "NEUTRO"
+            ),
             "strategy": adaptive.get("strategy"),
             "regime": (
                 adaptive.get("regime")
-                or adaptive.get("report", {}).get("regime", {}).get("regime")
+                or adaptive_report.get("regime", {}).get("regime")
             ),
-            "eligible": adaptive.get("report", {}).get("eligible", False),
+            "eligible": adaptive_eligible,
             "reason": adaptive.get("reason")
         },
         "time": now_iso()
@@ -1149,7 +1179,7 @@ def ensure_live_armed():
 
     raise HTTPException(
         403,
-        "Execucao real desabilitada nesta compilacao 5.8.0."
+        "Execucao real desabilitada nesta compilacao 5.8.1."
     )
 
 
@@ -1169,7 +1199,7 @@ async def lifespan(app):
 
     initialize_database()
 
-    # INTEGRACAO DRY-RUN: tabela independente no Neon.
+    # Banco DRY-RUN independente.
     initialize_dry_run_database()
 
     try:
@@ -1198,7 +1228,6 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# INTEGRACAO DRY-RUN: registra as rotas /api/dry-run.
 app.include_router(dry_run_router)
 
 
@@ -1214,15 +1243,15 @@ class LiveOrderRequest(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return """
+    return f"""
     <!doctype html>
     <html>
     <head>
         <meta charset='utf-8'>
-        <title>AutoTrader IA 5.8.0</title>
+        <title>{APP_NAME} {APP_VERSION}</title>
     </head>
     <body>
-        <h1>AutoTrader IA 5.8.0</h1>
+        <h1>{APP_NAME} {APP_VERSION}</h1>
         <p>Backend operacional. Abra /app52 para o painel.</p>
     </body>
     </html>
@@ -1513,7 +1542,7 @@ def account(
         )
 
 
-# Diagnostico privado em somente leitura.
+# Diagnostico privado somente leitura.
 # Nao cria, altera ou cancela ordens.
 
 @app.get("/api/live/preflight")
@@ -1539,7 +1568,6 @@ def live_preflight(
     try:
         exchange = private_client()
 
-        # fetch_balance e uma consulta privada de leitura.
         balance = exchange.fetch_balance()
 
         usd_free = free_balance(balance, "USD")
@@ -1550,7 +1578,6 @@ def live_preflight(
         result["checks"]["private_api_connection"] = "OK"
         result["checks"]["balance_permission"] = "OK"
 
-        # Nenhuma tentativa de compra ou venda e realizada.
         result["account"] = {
             "currency": "USD",
             "usd_available": usd_free,
@@ -1611,7 +1638,7 @@ def live_arm(
 
     raise HTTPException(
         403,
-        "Modulo de ordens reais permanece bloqueado na versao 5.8.0."
+        "Modulo de ordens reais permanece bloqueado na versao 5.8.1."
     )
 
 
@@ -1704,7 +1731,7 @@ def backup(
         content=jsonable_encoder(data),
         headers={
             "Content-Disposition":
-            "attachment; filename=autotrader-v5-8-0-backup.json"
+            "attachment; filename=autotrader-v5-8-1-backup.json"
         }
     )
 
@@ -1787,6 +1814,7 @@ def get_candles(
             "candles": [
                 {
                     "time": int(c[0] / 1000),
+                    "timestamp": int(c[0]),
                     "open": float(c[1]),
                     "high": float(c[2]),
                     "low": float(c[3]),
