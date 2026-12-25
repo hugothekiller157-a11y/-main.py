@@ -1,53 +1,41 @@
 
-name: Build AutoTrader IA APK
+name: Build AutoTrader IA 5.2.0 APK
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - '.github/workflows/build-autotrader-apk.yml'
-
-permissions:
-  contents: read
+      - ".github/workflows/build-autotrader-apk.yml"
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - name: Baixar codigo
+        uses: actions/checkout@v4
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
-          packages: ''
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK 35
-        run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Setup Gradle
+      - name: Configurar Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: "8.9"
 
-      - name: Create Android project
+      - name: Criar projeto Android
         shell: bash
         run: |
-          mkdir -p android-app/app/src/main/java/com/autotraderia/app
-          mkdir -p android-app/app/src/main/res/values
+          mkdir -p app/src/main/java/com/autotraderia/app52
+          mkdir -p app/src/main/res/values
 
-          cat > android-app/settings.gradle <<'EOF'
+          cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
                   google()
@@ -55,6 +43,7 @@ jobs:
                   gradlePluginPortal()
               }
           }
+
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
@@ -62,70 +51,79 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = 'AutoTraderIA'
-          include ':app'
+
+          rootProject.name = "AutoTraderIA52"
+          include(":app")
           EOF
 
-          cat > android-app/build.gradle <<'EOF'
+          cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.7.3' apply false
           }
           EOF
 
-          cat > android-app/gradle.properties <<'EOF'
+          cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           EOF
 
-          cat > android-app/app/build.gradle <<'EOF'
+          cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
           }
 
           android {
-              namespace 'com.autotraderia.app'
+              namespace 'com.autotraderia.app52'
               compileSdk 35
 
               defaultConfig {
-                  applicationId 'com.autotraderia.app'
+                  applicationId 'com.autotraderia.app52'
                   minSdk 23
                   targetSdk 35
-                  versionCode 502
-                  versionName '5.0.2'
+                  versionCode 520
+                  versionName '5.2.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
               }
           }
           EOF
 
-          cat > android-app/app/src/main/AndroidManifest.xml <<'EOF'
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
 
               <application
                   android:allowBackup="false"
-                  android:label="AutoTrader IA"
+                  android:label="AutoTrader IA 5.2"
                   android:theme="@style/AppTheme"
                   android:usesCleartextTraffic="false">
 
                   <activity
                       android:name=".MainActivity"
-                      android:configChanges="orientation|screenSize|keyboardHidden"
                       android:exported="true">
-
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
-
                   </activity>
               </application>
           </manifest>
           EOF
 
-          cat > android-app/app/src/main/res/values/styles.xml <<'EOF'
+          cat > app/src/main/res/values/styles.xml <<'EOF'
           <resources>
-              <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+              <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
                   <item name="android:fontFamily">sans</item>
-                  <item name="android:colorAccent">#20C997</item>
+                  <item name="android:colorAccent">#16C784</item>
                   <item name="android:statusBarColor">#101820</item>
                   <item name="android:navigationBarColor">#101820</item>
                   <item name="android:windowLightStatusBar">false</item>
@@ -133,147 +131,57 @@ jobs:
           </resources>
           EOF
 
-          cat > android-app/app/src/main/java/com/autotraderia/app/MainActivity.java <<'EOF'
-          package com.autotraderia.app;
+          cat > app/src/main/java/com/autotraderia/app52/MainActivity.java <<'EOF'
+          package com.autotraderia.app52;
 
           import android.app.Activity;
           import android.os.Bundle;
-          import android.graphics.Color;
-          import android.view.Gravity;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.WebSettings;
           import android.view.View;
-          import android.webkit.*;
-          import android.widget.FrameLayout;
-          import android.widget.ProgressBar;
-          import android.widget.Toast;
+          import android.view.Window;
+          import android.view.WindowManager;
 
           public class MainActivity extends Activity {
-
-              private static final String HOME =
-                  "https://main-py-1-pa76.onrender.com/";
-
               private WebView webView;
-              private ProgressBar progress;
+
+              private static final String HOME_URL =
+                  "https://main-py-1-pa76.onrender.com/app52";
 
               @Override
-              public void onCreate(Bundle b) {
-                  super.onCreate(b);
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
 
-                  getWindow().setStatusBarColor(Color.rgb(16,24,32));
-                  getWindow().setNavigationBarColor(Color.rgb(16,24,32));
-
-                  FrameLayout root = new FrameLayout(this);
-                  root.setBackgroundColor(Color.rgb(16,24,32));
+                  Window window = getWindow();
+                  window.setStatusBarColor(0xFF101820);
+                  window.setNavigationBarColor(0xFF101820);
 
                   webView = new WebView(this);
-                  WebSettings s = webView.getSettings();
+                  setContentView(webView);
 
-                  s.setJavaScriptEnabled(true);
-                  s.setDomStorageEnabled(true);
-                  s.setLoadWithOverviewMode(true);
-                  s.setUseWideViewPort(true);
-                  s.setJavaScriptCanOpenWindowsAutomatically(false);
-                  s.setSupportMultipleWindows(false);
-                  s.setAllowFileAccess(false);
-                  s.setAllowContentAccess(false);
-                  s.setMixedContentMode(
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setBuiltInZoomControls(false);
+                  settings.setDisplayZoomControls(false);
+                  settings.setSupportZoom(true);
+                  settings.setMixedContentMode(
                       WebSettings.MIXED_CONTENT_NEVER_ALLOW
                   );
 
-                  progress = new ProgressBar(
-                      this,
-                      null,
-                      android.R.attr.progressBarStyleHorizontal
-                  );
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient());
 
-                  progress.setMax(100);
-                  progress.setProgressTintList(
-                      android.content.res.ColorStateList.valueOf(
-                          Color.rgb(32,201,151)
-                      )
-                  );
-
-                  webView.setWebViewClient(new WebViewClient() {
-
-                      @Override
-                      public boolean shouldOverrideUrlLoading(
-                          WebView v,
-                          WebResourceRequest r
-                      ) {
-                          String h = r.getUrl().getHost();
-
-                          if (h != null &&
-                              (h.equals("main-py-1-pa76.onrender.com") ||
-                               h.endsWith(".onrender.com"))) {
-                              return false;
-                          }
-
-                          Toast.makeText(
-                              MainActivity.this,
-                              "Link externo bloqueado dentro do app.",
-                              Toast.LENGTH_SHORT
-                          ).show();
-
-                          return true;
-                      }
-
-                      @Override
-                      public void onReceivedError(
-                          WebView v,
-                          WebResourceRequest r,
-                          WebResourceError e
-                      ) {
-                          if (r.isForMainFrame()) {
-                              v.loadData(
-                                  "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
-                                  "<body style='background:#101820;color:white;font:16px sans-serif;padding:24px'>" +
-                                  "<h2>Sem conexão</h2>" +
-                                  "<p>Verifique sua internet e tente novamente.</p>" +
-                                  "<button onclick='location.reload()'>Tentar novamente</button>" +
-                                  "</body>",
-                                  "text/html",
-                                  "UTF-8"
-                              );
-                          }
-                      }
-                  });
-
-                  webView.setWebChromeClient(new WebChromeClient() {
-                      @Override
-                      public void onProgressChanged(WebView v, int n) {
-                          progress.setProgress(n);
-                          progress.setVisibility(
-                              n >= 100 ? View.GONE : View.VISIBLE
-                          );
-                      }
-                  });
-
-                  root.addView(
-                      webView,
-                      new FrameLayout.LayoutParams(-1,-1)
-                  );
-
-                  root.addView(
-                      progress,
-                      new FrameLayout.LayoutParams(
-                          -1,
-                          dp(3),
-                          Gravity.TOP
-                      )
-                  );
-
-                  setContentView(root);
-
-                  if (b == null) {
-                      webView.loadUrl(HOME);
+                  if (savedInstanceState != null) {
+                      webView.restoreState(savedInstanceState);
                   } else {
-                      webView.restoreState(b);
+                      webView.loadUrl(HOME_URL);
                   }
-              }
-
-              private int dp(int n) {
-                  return (int)(
-                      n * getResources().getDisplayMetrics().density + 0.5f
-                  );
               }
 
               @Override
@@ -286,17 +194,16 @@ jobs:
               }
 
               @Override
-              protected void onSaveInstanceState(Bundle b) {
-                  super.onSaveInstanceState(b);
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
                   if (webView != null) {
-                      webView.saveState(b);
+                      webView.saveState(outState);
                   }
               }
 
               @Override
               protected void onDestroy() {
                   if (webView != null) {
-                      webView.stopLoading();
                       webView.destroy();
                       webView = null;
                   }
@@ -305,14 +212,12 @@ jobs:
           }
           EOF
 
-      - name: Build debug APK
-        working-directory: android-app
-        run: gradle --no-daemon assembleDebug
+      - name: Gerar APK
+        run: gradle assembleDebug
 
-      - name: Upload APK
+      - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: AutoTrader-IA-5.0.2-APK
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          name: AutoTrader-IA-5.2.0-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
