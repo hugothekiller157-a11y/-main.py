@@ -5,327 +5,1026 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="theme-color" content="#07111f">
-<title>AutoTrader IA 5.8.0</title>
+<title>AutoTrader IA 5.8.4</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
+
 <style>
-:root{color-scheme:dark;--bg:#07111f;--panel:#0e1b2d;--line:#1d3048;--muted:#8fa3bb;--text:#e8f0fa;--green:#19c78a;--red:#ff5b6e;--blue:#58a6ff}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#10233b 0,#07111f 55%);color:var(--text);font:14px Inter,system-ui,Arial,sans-serif}
-main{max-width:1200px;margin:auto;padding:18px}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:4px 0 18px}
-h1{font-size:24px;margin:0;letter-spacing:-.5px}h2{font-size:16px;margin:0 0 14px}.sub,.muted,.label{color:var(--muted)}.sub{font-size:12px;margin-top:4px}
+:root{
+ color-scheme:dark;
+ --bg:#07111f;--panel:#0e1b2d;--line:#1d3048;
+ --muted:#8fa3bb;--text:#e8f0fa;
+ --green:#19c78a;--red:#ff5b6e;--blue:#58a6ff;
+ --yellow:#f5c15c;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;background:radial-gradient(ellipse at top,#10233b 0,#07111f 55%);
+ color:var(--text);font:14px Inter,system-ui,Arial,sans-serif
+}
+main{max-width:1250px;margin:auto;padding:18px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:4px 0 18px}
+h1{font-size:24px;margin:0;letter-spacing:-.5px}
+h2{font-size:16px;margin:0 0 14px}
+h3{font-size:13px;margin:0 0 10px}
+.sub,.muted,.label{color:var(--muted)}
+.sub{font-size:12px;margin-top:4px}
 .pill{border:1px solid var(--line);border-radius:30px;padding:7px 11px;font-size:11px;color:var(--muted);white-space:nowrap}
 .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:12px 0}
-.panel,.metric{background:linear-gradient(145deg,rgba(17,34,55,.98),rgba(10,23,39,.98));border:1px solid var(--line);border-radius:16px;padding:15px;box-shadow:0 10px 30px #0002}
-.metric .label{font-size:11px}.value{font-size:21px;font-weight:750;margin-top:7px;overflow-wrap:anywhere}
+.panel,.metric{
+ background:linear-gradient(145deg,rgba(17,34,55,.98),rgba(10,23,39,.98));
+ border:1px solid var(--line);border-radius:16px;padding:15px;
+ box-shadow:0 10px 30px #0002
+}
+.metric .label{font-size:11px}
+.value{font-size:21px;font-weight:750;margin-top:7px;overflow-wrap:anywhere}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
-select,input{background:#091728;color:var(--text);border:1px solid #29415d;border-radius:9px;padding:10px;min-width:0}
-button{border:0;border-radius:9px;padding:10px 13px;background:#1c4774;color:white;font-weight:700;cursor:pointer}
-button:disabled{opacity:.4}button.primary{background:#087f5b}button.danger{background:#9e3345}
-#chart{height:390px;width:100%;position:relative}.chart-note{font-size:11px;color:var(--muted);margin-top:8px}
+select,input{
+ background:#091728;color:var(--text);border:1px solid #29415d;
+ border-radius:9px;padding:10px;min-width:0
+}
+button{
+ border:0;border-radius:9px;padding:10px 13px;
+ background:#1c4774;color:white;font-weight:700;cursor:pointer
+}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.primary{background:#087f5b}
+button.danger{background:#9e3345}
+#chart{height:360px;width:100%;position:relative}
+.chart-note{font-size:11px;color:var(--muted);margin-top:8px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
-.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:440px}td,th{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);font-size:12px}th{color:var(--muted);font-weight:600}
-.good{color:var(--green)}.bad{color:var(--red)}.warn{color:#f5c15c}
-.notice{background:#0a1b2d;border:1px solid var(--line);padding:12px;border-radius:11px;color:var(--muted);font-size:12px;line-height:1.5}
-.tokenrow{display:flex;gap:8px;margin-top:10px}.tokenrow input{flex:1}
-#message{min-height:18px;color:#f5c15c;font-size:12px;margin-top:8px}
-@media(max-width:700px){main{padding:12px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.two{grid-template-columns:1fr}#chart{height:330px}.value{font-size:18px}h1{font-size:21px}.panel,.metric{padding:12px}}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:520px}
+td,th{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);font-size:12px;white-space:nowrap}
+th{color:var(--muted);font-weight:600}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+.warn{color:var(--yellow)}
+.notice{
+ background:#0a1b2d;border:1px solid var(--line);padding:12px;
+ border-radius:11px;color:var(--muted);font-size:12px;line-height:1.5
+}
+.tokenrow{display:flex;gap:8px;margin-top:10px}
+.tokenrow input{flex:1}
+#message{min-height:18px;color:var(--yellow);font-size:12px;margin-top:8px}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.info-card{background:#091728;border:1px solid var(--line);border-radius:11px;padding:12px;min-width:0}
+.info-card .k{font-size:11px;color:var(--muted)}
+.info-card .v{font-size:15px;font-weight:700;margin-top:6px;overflow-wrap:anywhere}
+.asset-box{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px;background:#091728}
+.asset-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px}
+.tag{font-size:10px;border-radius:20px;padding:5px 8px;background:#172b42;color:var(--muted)}
+.tag.good{background:#10392f;color:var(--green)}
+.tag.bad{background:#421e2a;color:var(--red)}
+.tag.warn{background:#40351d;color:var(--yellow)}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#07111f;border:1px solid var(--line);
+ border-radius:9px;padding:10px;font-size:11px;color:#b9cce1;
+ max-height:260px;overflow:auto
+}
+.empty{color:var(--muted);font-size:12px;padding:12px 4px}
+.section-space{margin-top:12px}
+@media(max-width:800px){
+ main{padding:12px}
+ .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .two{grid-template-columns:1fr}
+ .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #chart{height:320px}
+ .value{font-size:18px}
+ h1{font-size:21px}
+ .panel,.metric{padding:12px}
+}
+@media(max-width:420px){
+ .cards{grid-template-columns:1fr 1fr}
+ .tokenrow{flex-wrap:wrap}
+ .tokenrow input{flex-basis:100%}
+}
 </style>
 </head>
-<body><main>
+
+<body>
+<main>
+
 <header class="top">
- <div><h1>AutoTrader <span style="color:var(--green)">IA</span></h1><div class="sub">VERSÃO 5.8.0 · KRAKEN SPOT · USD</div></div>
+ <div>
+  <h1>AutoTrader <span style="color:var(--green)">IA</span></h1>
+  <div class="sub">VERSÃO 5.8.4 · KRAKEN SPOT · USD · DRY-RUN</div>
+ </div>
  <span class="pill" id="connection">CONECTANDO</span>
 </header>
 
 <section class="grid">
- <div class="metric"><div class="label">Saldo disponível</div><div class="value" id="cash">--</div></div>
- <div class="metric"><div class="label">Patrimônio estimado</div><div class="value" id="equity">--</div></div>
- <div class="metric"><div class="label">Resultado simulado</div><div class="value" id="profit">--</div></div>
- <div class="metric"><div class="label">Robô</div><div class="value" id="botstate">--</div></div>
+ <div class="metric">
+  <div class="label">Resultado realizado DRY-RUN</div>
+  <div class="value" id="profit">--</div>
+ </div>
+ <div class="metric">
+  <div class="label">Execuções simuladas</div>
+  <div class="value" id="executions">--</div>
+ </div>
+ <div class="metric">
+  <div class="label">Posições abertas</div>
+  <div class="value" id="openPositions">--</div>
+ </div>
+ <div class="metric">
+  <div class="label">Estado do sistema</div>
+  <div class="value" id="botstate">--</div>
+ </div>
 </section>
 
 <section class="panel">
+ <h2>Segurança e configuração do sistema</h2>
+ <div class="cards">
+  <div class="info-card">
+   <div class="k">Modo</div>
+   <div class="v good" id="mode">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Versão do backend</div>
+   <div class="v" id="appVersion">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Ordens habilitadas</div>
+   <div class="v" id="ordersEnabled">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Trading real</div>
+   <div class="v" id="realTrading">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">API privada utilizada</div>
+   <div class="v" id="privateApi">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Valor máximo por operação</div>
+   <div class="v" id="maxOrder">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Taxa por lado</div>
+   <div class="v" id="feeRate">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Slippage por lado</div>
+   <div class="v" id="slippageRate">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Stop-loss configurado</div>
+   <div class="v" id="stopPct">--</div>
+  </div>
+  <div class="info-card">
+   <div class="k">Take-profit configurado</div>
+   <div class="v" id="targetPct">--</div>
+  </div>
+ </div>
+ <div class="chart-note" id="statusTime">Aguardando dados do servidor...</div>
+</section>
+
+<section class="panel section-space">
  <div class="toolbar">
   <h2 style="margin:0 auto 0 0">Gráfico profissional</h2>
   <select id="asset" aria-label="Ativo">
-   <option value="BTC">BTC/USD</option><option value="ETH">ETH/USD</option>
-   <option value="ADA">ADA/USD</option><option value="SOL">SOL/USD</option>
+   <option value="BTC">BTC/USD</option>
+   <option value="ETH">ETH/USD</option>
+   <option value="ADA">ADA/USD</option>
+   <option value="SOL">SOL/USD</option>
   </select>
   <select id="timeframe" aria-label="Período">
-   <option value="5m">5 minutos</option><option value="15m" selected>15 minutos</option>
-   <option value="1h">1 hora</option><option value="4h">4 horas</option><option value="1d">1 dia</option>
+   <option value="5m">5 minutos</option>
+   <option value="15m" selected>15 minutos</option>
+   <option value="1h">1 hora</option>
+   <option value="4h">4 horas</option>
+   <option value="1d">1 dia</option>
   </select>
   <button id="reloadChart">ATUALIZAR</button>
  </div>
  <div id="chart"></div>
- <div class="chart-note">Candles públicos da Kraken. Arraste para navegar e use o gesto de pinça/zoom. O candle mais recente pode ainda estar em formação.</div>
+ <div class="chart-note">
+  Candles públicos da Kraken. Arraste para navegar e use o gesto de pinça/zoom.
+  O candle mais recente pode ainda estar em formação.
+ </div>
  <div id="chartMessage" class="chart-note">Carregando candles...</div>
 </section>
 
-<section class="panel" style="margin-top:12px">
+<section class="panel section-space">
  <h2>Proteção e comandos da simulação</h2>
- <div class="notice">O token é usado apenas para autenticar comandos protegidos. Ele fica salvo somente na sessão deste navegador. O gráfico e os dados públicos não exigem token. O modo real permanece bloqueado conforme as proteções do servidor.</div>
- <div class="tokenrow"><input id="token" type="password" placeholder="APP_TOKEN configurado no Render" autocomplete="off"><button id="validate">VALIDAR</button><button id="clearToken">LIMPAR</button></div>
+ <div class="notice">
+  O painel utiliza somente o fluxo DRY-RUN. O token é mantido apenas na sessão
+  atual do navegador. A consulta de status é somente leitura.
+  A análise aciona exclusivamente a varredura simulada do backend.
+  Nenhum comando de negociação real está disponível nesta interface.
+ </div>
+
+ <div class="tokenrow">
+  <input id="token" type="password" placeholder="APP_TOKEN configurado no Render" autocomplete="off">
+  <button id="saveToken">USAR TOKEN</button>
+  <button id="clearToken">LIMPAR</button>
+ </div>
+
  <div id="message"></div>
+
  <div class="toolbar" style="margin-top:10px">
-  <button class="primary" id="startBtn" disabled>INICIAR SIMULAÇÃO</button>
-  <button class="danger" id="stopBtn" disabled>PARAR SIMULAÇÃO</button>
-  <button id="scanBtn" disabled>ANALISAR AGORA</button>
+  <button class="primary" id="scanBtn" disabled>ANALISAR AGORA</button>
+  <button id="refreshBtn">ATUALIZAR DADOS</button>
+ </div>
+ <div class="chart-note">
+  A varredura pode registrar uma compra ou venda simulada caso o motor aprove
+  a estratégia e as condições de execução sejam satisfeitas.
+ </div>
+</section>
+
+<section class="panel section-space">
+ <h2>Posições simuladas e proteção</h2>
+ <div class="tablewrap">
+  <table>
+   <thead>
+    <tr>
+     <th>Ativo</th>
+     <th>Quantidade</th>
+     <th>Entrada</th>
+     <th>Preço atual</th>
+     <th>Stop-loss</th>
+     <th>Take-profit</th>
+     <th>Resultado</th>
+    </tr>
+   </thead>
+   <tbody id="positions">
+    <tr><td colspan="7">Carregando...</td></tr>
+   </tbody>
+  </table>
+ </div>
+ <div class="chart-note">
+  Stop-loss e take-profit são verificados durante as varreduras DRY-RUN.
+  Não representam monitoramento contínuo do mercado.
  </div>
 </section>
 
 <div class="two">
- <section class="panel"><h2>Mercados monitorados</h2><div class="tablewrap"><table><thead><tr><th>Par</th><th>Preço USD</th><th>Sinal</th><th>RSI</th></tr></thead><tbody id="markets"><tr><td colspan="4">Carregando...</td></tr></tbody></table></div></section>
- <section class="panel"><h2>Posições simuladas</h2><div class="tablewrap"><table><thead><tr><th>Ativo</th><th>Quantidade</th><th>Custo</th><th>Preço</th></tr></thead><tbody id="positions"><tr><td colspan="4">Carregando...</td></tr></tbody></table></div></section>
+ <section class="panel">
+  <h2>Mercados monitorados</h2>
+  <div class="tablewrap">
+   <table>
+    <thead>
+     <tr><th>Par</th><th>Preço USD</th><th>Sinal</th><th>RSI</th></tr>
+    </thead>
+    <tbody id="markets">
+     <tr><td colspan="4">Carregando...</td></tr>
+    </tbody>
+   </table>
+  </div>
+ </section>
+
+ <section class="panel">
+  <h2>Resumo das execuções</h2>
+  <div class="cards">
+   <div class="info-card">
+    <div class="k">Registros</div>
+    <div class="v" id="totalRecords">--</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Execuções</div>
+    <div class="v" id="totalExecutions">--</div>
+   </div>
+   <div class="info-card">
+    <div class="k">PnL realizado</div>
+    <div class="v" id="realizedPnl">--</div>
+   </div>
+  </div>
+ </section>
 </div>
 
-<section class="panel" style="margin-top:12px"><h2>Histórico de operações simuladas</h2><div class="tablewrap"><table><thead><tr><th>Data</th><th>Par</th><th>Lado</th><th>Valor líquido/custo</th><th>Resultado</th><th>Motivo</th></tr></thead><tbody id="history"><tr><td colspan="6">Carregando...</td></tr></tbody></table></div></section>
+<section class="panel section-space">
+ <h2>Diagnóstico do motor adaptativo</h2>
+ <div class="notice">
+  Os diagnósticos abaixo representam o resultado da última varredura recebida
+  nesta sessão. NEUTRO ou NOT_APPROVED significa que o motor não aprovou
+  uma estratégia para aquele ativo.
+ </div>
+ <div id="diagnostics">
+  <div class="empty">Nenhum diagnóstico de varredura nesta sessão.</div>
+ </div>
+</section>
 
-<section class="panel" style="margin-top:12px"><h2>Segurança</h2><div class="notice"><b class="good">SIMULAÇÃO</b> — este painel não adiciona botões nem rotas para enviar ordens reais. A negociação real continua dependente das travas já existentes no backend. Não altere as variáveis de segurança do Render para testar o gráfico.</div></section>
+<section class="panel section-space">
+ <h2>Histórico de execuções DRY-RUN</h2>
+ <div class="tablewrap">
+  <table>
+   <thead>
+    <tr>
+     <th>Data</th>
+     <th>Ativo</th>
+     <th>Lado</th>
+     <th>Preço</th>
+     <th>Quantidade</th>
+     <th>Resultado</th>
+     <th>Motivo</th>
+    </tr>
+   </thead>
+   <tbody id="history">
+    <tr><td colspan="7">Carregando...</td></tr>
+   </tbody>
+  </table>
+ </div>
+</section>
+
+<section class="panel section-space">
+ <h2>Última varredura</h2>
+ <div id="scanSummary" class="empty">Nenhuma varredura realizada nesta sessão.</div>
+ <pre id="scanRaw" hidden></pre>
+</section>
+
+<section class="panel section-space">
+ <h2>Segurança operacional</h2>
+ <div class="notice">
+  <b class="good">SOMENTE SIMULAÇÃO</b><br>
+  Este painel não disponibiliza comandos para habilitar trading real,
+  armar operações reais, enviar ordens privadas ou cancelar ordens reais.
+  O modo real permanece bloqueado no backend.
+  Não altere as variáveis de segurança do Render para testar o painel.
+ </div>
+</section>
+
 </main>
 
 <script>
-const $=id=>document.getElementById(id);
-let chart=null,candleSeries=null,volumeSeries=null,chartReady=false;
-const token=()=>sessionStorage.getItem('autotrader52_token')||'';
-const money=v=>v==null||!Number.isFinite(Number(v))?'--':Number(v).toFixed(4)+' USD';
+'use strict';
 
-function setMessage(t,kind='warn'){
- $('message').textContent=t;
- $('message').className=kind;
+const $ = id => document.getElementById(id);
+
+let chart = null;
+let candleSeries = null;
+let volumeSeries = null;
+let chartReady = false;
+let lastScan = null;
+
+const TOKEN_KEY = 'autotrader52_token';
+
+function token(){
+ return sessionStorage.getItem(TOKEN_KEY) || '';
+}
+
+function numberValue(v){
+ const n = Number(v);
+ return v !== null && v !== undefined && v !== '' && Number.isFinite(n)
+  ? n : null;
+}
+
+function money(v){
+ const n = numberValue(v);
+ return n === null ? '--' : n.toFixed(4) + ' USD';
+}
+
+function price(v){
+ const n = numberValue(v);
+ return n === null ? '--' : n.toLocaleString('en-US',{
+  maximumFractionDigits:10
+ });
+}
+
+function pct(v){
+ const n = numberValue(v);
+ return n === null ? '--' : (n * 100).toFixed(2) + '%';
+}
+
+function rate(v){
+ const n = numberValue(v);
+ return n === null ? '--' : (n * 100).toFixed(4) + '%';
+}
+
+function esc(v){
+ return String(v ?? '').replace(/[&<>"']/g,c=>({
+  '&':'&amp;',
+  '<':'&lt;',
+  '>':'&gt;',
+  '"':'&quot;',
+  "'":'&#39;'
+ }[c]));
+}
+
+function setMessage(message,kind='warn'){
+ $('message').textContent = message;
+ $('message').className = kind;
+}
+
+function setText(id,value){
+ $(id).textContent = value === null || value === undefined || value === ''
+  ? '--' : String(value);
+}
+
+function setBoolean(id,value){
+ if(value === true){
+  setText(id,'NÃO' === id ? 'NÃO' : 'SIM');
+  $(id).className = 'v good';
+ }else if(value === false){
+  setText(id,'NÃO');
+  $(id).className = 'v ' + (id === 'ordersEnabled' || id === 'realTrading' || id === 'privateApi' ? 'good' : 'warn');
+ }else{
+  setText(id,'--');
+  $(id).className = 'v';
+ }
 }
 
 async function api(path,method='GET'){
- const headers={};
- if(token())headers['X-App-Token']=token();
- const r=await fetch(path,{method,headers});
- let d={};
- try{d=await r.json()}catch(e){}
- if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));
- return d;
+ const headers = {};
+ if(token()) headers['X-App-Token'] = token();
+
+ const response = await fetch(path,{
+  method,
+  headers,
+  cache:'no-store'
+ });
+
+ let data = {};
+ try{
+  data = await response.json();
+ }catch(e){}
+
+ if(!response.ok){
+  const detail = data.detail || data.message || ('HTTP ' + response.status);
+  throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+ }
+ return data;
 }
 
+/* ---------------------------
+   Gráfico público
+---------------------------- */
+
 function initChart(){
- if(typeof LightweightCharts==='undefined'){
-  $('chartMessage').textContent='Biblioteca do gráfico indisponível. Verifique a conexão.';
+ if(typeof LightweightCharts === 'undefined'){
+  $('chartMessage').textContent = 'Biblioteca do gráfico indisponível.';
   return;
  }
- const el=$('chart');
- chart=LightweightCharts.createChart(el,{
-  width:el.clientWidth,height:el.clientHeight,
-  layout:{background:{type:'solid',color:'#0b192a'},textColor:'#9db0c6'},
-  grid:{vertLines:{color:'#172b42'},horzLines:{color:'#172b42'}},
+
+ const el = $('chart');
+
+ chart = LightweightCharts.createChart(el,{
+  width:el.clientWidth,
+  height:el.clientHeight,
+  layout:{
+   background:{type:'solid',color:'#0b192a'},
+   textColor:'#9db0c6'
+  },
+  grid:{
+   vertLines:{color:'#172b42'},
+   horzLines:{color:'#172b42'}
+  },
   rightPriceScale:{borderColor:'#29415d'},
-  timeScale:{borderColor:'#29415d',timeVisible:true,secondsVisible:false},
+  timeScale:{
+   borderColor:'#29415d',
+   timeVisible:true,
+   secondsVisible:false
+  },
   crosshair:{mode:LightweightCharts.CrosshairMode.Normal},
-  handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},
-  handleScale:{axisPressedMouseMove:true,mouseWheel:true,pinch:true}
+  handleScroll:{
+   mouseWheel:true,
+   pressedMouseMove:true,
+   horzTouchDrag:true,
+   vertTouchDrag:false
+  },
+  handleScale:{
+   axisPressedMouseMove:true,
+   mouseWheel:true,
+   pinch:true
+  }
  });
- candleSeries=chart.addCandlestickSeries({
-  upColor:'#19c78a',downColor:'#ff5b6e',
-  borderUpColor:'#19c78a',borderDownColor:'#ff5b6e',
-  wickUpColor:'#19c78a',wickDownColor:'#ff5b6e'
+
+ candleSeries = chart.addCandlestickSeries({
+  upColor:'#19c78a',
+  downColor:'#ff5b6e',
+  borderUpColor:'#19c78a',
+  borderDownColor:'#ff5b6e',
+  wickUpColor:'#19c78a',
+  wickDownColor:'#ff5b6e'
  });
- volumeSeries=chart.addHistogramSeries({
-  priceFormat:{type:'volume'},priceScaleId:'volume',
+
+ volumeSeries = chart.addHistogramSeries({
+  priceFormat:{type:'volume'},
+  priceScaleId:'volume',
   scaleMargins:{top:0.82,bottom:0}
  });
- chart.priceScale('volume').applyOptions({scaleMargins:{top:0.82,bottom:0}});
- chartReady=true;
- if(typeof ResizeObserver!=='undefined'){
+
+ chart.priceScale('volume').applyOptions({
+  scaleMargins:{top:0.82,bottom:0}
+ });
+
+ chartReady = true;
+
+ if(typeof ResizeObserver !== 'undefined'){
   new ResizeObserver(()=>{
-   if(chart)chart.applyOptions({width:el.clientWidth,height:el.clientHeight});
+   if(chart){
+    chart.applyOptions({
+     width:el.clientWidth,
+     height:el.clientHeight
+    });
+   }
   }).observe(el);
  }
 }
 
-/* Normaliza tanto objetos da API como arrays OHLCV. */
 function normalizeCandle(c){
- const rawTime=Array.isArray(c)?c[0]:(c.time??c.timestamp??c.t);
- let time;
- if(typeof rawTime==='string'&&!/^\d+(\.\d+)?$/.test(rawTime)){
-  time=Math.floor(Date.parse(rawTime)/1000);
- }else{
-  const n=Number(rawTime);
-  time=Math.floor(n>1e12?n/1000:n);
- }
- const open=Number(Array.isArray(c)?c[1]:c.open);
- const high=Number(Array.isArray(c)?c[2]:c.high);
- const low=Number(Array.isArray(c)?c[3]:c.low);
- const close=Number(Array.isArray(c)?c[4]:c.close);
- const volume=Number(Array.isArray(c)?c[5]:(c.volume??c.vol??0));
+ const rawTime = Array.isArray(c)
+  ? c[0]
+  : (c.time ?? c.timestamp ?? c.t);
 
- if(!Number.isFinite(time)||time<=0||
-    ![open,high,low,close].every(Number.isFinite))return null;
+ let time;
+
+ if(typeof rawTime === 'string' && !/^\d+(\.\d+)?$/.test(rawTime)){
+  time = Math.floor(Date.parse(rawTime)/1000);
+ }else{
+  const n = Number(rawTime);
+  time = Math.floor(n > 1e12 ? n/1000 : n);
+ }
+
+ const open = Number(Array.isArray(c) ? c[1] : c.open);
+ const high = Number(Array.isArray(c) ? c[2] : c.high);
+ const low = Number(Array.isArray(c) ? c[3] : c.low);
+ const close = Number(Array.isArray(c) ? c[4] : c.close);
+ const volume = Number(Array.isArray(c) ? c[5] : (c.volume ?? c.vol ?? 0));
+
+ if(!Number.isFinite(time) || time <= 0 ||
+    ![open,high,low,close].every(Number.isFinite)){
+  return null;
+ }
+
+ if(high < Math.max(open,close,low) ||
+    low > Math.min(open,close,high)){
+  return null;
+ }
 
  return {
   time,open,high,low,close,
-  volume:Number.isFinite(volume)?volume:0
+  volume:Number.isFinite(volume) ? volume : 0
  };
 }
 
 async function loadCandles(){
- if(!chartReady)initChart();
- if(!chartReady)return;
+ if(!chartReady) initChart();
+ if(!chartReady) return;
 
- const asset=$('asset').value;
- const tf=$('timeframe').value;
- $('chartMessage').textContent='Buscando '+asset+'/USD · '+tf+'...';
+ const asset = $('asset').value;
+ const timeframe = $('timeframe').value;
+
+ $('chartMessage').textContent =
+  'Buscando ' + asset + '/USD · ' + timeframe + '...';
 
  try{
-  const data=await api(
-   `/api/candles/${encodeURIComponent(asset)}?timeframe=${encodeURIComponent(tf)}&limit=240`
+  const data = await api(
+   `/api/candles/${encodeURIComponent(asset)}?timeframe=${encodeURIComponent(timeframe)}&limit=240`
   );
 
-  if(!Array.isArray(data.candles)||!data.candles.length){
-   throw new Error('A Kraken não retornou candles.');
+  if(!Array.isArray(data.candles) || !data.candles.length){
+   throw new Error('A API não retornou candles.');
   }
 
-  const normalized=data.candles.map(normalizeCandle).filter(Boolean);
-  const byTime=new Map(normalized.map(c=>[c.time,c]));
-  const candles=[...byTime.values()].sort((a,b)=>a.time-b.time);
+  const normalized = data.candles.map(normalizeCandle).filter(Boolean);
+  const byTime = new Map(normalized.map(c=>[c.time,c]));
+  const candles = [...byTime.values()].sort((a,b)=>a.time-b.time);
 
   if(!candles.length){
-   throw new Error('A API retornou candles em formato inválido.');
+   throw new Error('Formato de candles inválido.');
   }
 
-  const chartCandles=candles.map(({time,open,high,low,close})=>({
-   time,open,high,low,close
-  }));
+  candleSeries.setData(candles.map(c=>({
+   time:c.time,
+   open:c.open,
+   high:c.high,
+   low:c.low,
+   close:c.close
+  })));
 
-  const volumes=candles.map(c=>({
+  volumeSeries.setData(candles.map(c=>({
    time:c.time,
    value:Math.max(0,c.volume),
-   color:c.close>=c.open
-    ?'rgba(25,199,138,.35)'
-    :'rgba(255,91,110,.35)'
-  }));
+   color:c.close >= c.open
+    ? 'rgba(25,199,138,.35)'
+    : 'rgba(255,91,110,.35)'
+  })));
 
-  candleSeries.setData(chartCandles);
-  volumeSeries.setData(volumes);
   chart.timeScale().fitContent();
 
-  const last=candles[candles.length-1];
-  $('chartMessage').textContent=
-   `${data.symbol||asset+'/USD'} · ${data.timeframe||tf} · ${candles.length} candles · Último fechamento: ${last.close.toLocaleString('en-US',{maximumFractionDigits:8})} USD`;
+  const last = candles[candles.length-1];
 
- }catch(e){
-  $('chartMessage').textContent='Não foi possível carregar candles: '+e.message;
+  $('chartMessage').textContent =
+   `${data.symbol || asset+'/USD'} · ${data.timeframe || timeframe} · `+
+   `${candles.length} candles · Último fechamento: ${price(last.close)} USD`;
+
+ }catch(error){
+  $('chartMessage').textContent =
+   'Não foi possível carregar candles: ' + error.message;
  }
+}
+
+/* ---------------------------
+   Status DRY-RUN 5.8.4
+---------------------------- */
+
+function renderStatus(s){
+ setText('appVersion',s.app_version);
+ setText('mode',s.mode);
+ setText('botstate',s.status);
+
+ $('mode').className =
+  'v ' + (s.mode === 'DRY_RUN' ? 'good' : 'warn');
+
+ $('botstate').className =
+  'value ' + (s.status === 'ACTIVE' || s.status === 'SCAN_COMPLETE'
+   ? 'good' : 'warn');
+
+ setBoolean('ordersEnabled',s.orders_enabled);
+ setBoolean('realTrading',s.real_trading_enabled);
+ setBoolean('privateApi',s.private_api_used);
+
+ setText('maxOrder',money(s.max_order_usd));
+ setText('feeRate',rate(s.fee_rate_per_side));
+ setText('slippageRate',rate(s.slippage_rate_per_side));
+ setText('stopPct',pct(s.stop_loss_pct));
+ setText('targetPct',pct(s.take_profit_pct));
+
+ setText('totalRecords',s.total_records);
+ setText('totalExecutions',s.total_simulated_executions);
+ setText('realizedPnl',money(s.realized_pnl_usd));
+
+ setText('executions',s.total_simulated_executions);
+ setText('openPositions',Array.isArray(s.open_positions)
+  ? s.open_positions.length : '--');
+
+ $('profit').textContent = money(s.realized_pnl_usd);
+ $('profit').className =
+  'value ' + (Number(s.realized_pnl_usd) >= 0 ? 'good' : 'bad');
+
+ $('statusTime').textContent =
+  'Última atualização: ' + (s.time || '--') +
+  ' · Estado: ' + (s.status || '--');
+
+ renderPositions(s.open_positions || []);
+ renderRecentOrders(s.recent_orders || []);
+}
+
+function renderPositions(positions){
+ if(!Array.isArray(positions) || !positions.length){
+  $('positions').innerHTML =
+   '<tr><td colspan="7" class="empty">Nenhuma posição aberta</td></tr>';
+  return;
+ }
+
+ $('positions').innerHTML = positions.map(p=>{
+  const asset = p.asset || p.symbol || '--';
+  const quantity = p.quantity ?? p.qty;
+  const entry = p.entry_price ?? p.average_entry_price;
+  const current = p.current_price ?? p.mark_price;
+  const stop = p.stop_loss_price;
+  const target = p.take_profit_price;
+  const pnl = p.unrealized_pnl_usd ?? p.pnl_usd;
+
+  return `
+   <tr>
+    <td>${esc(asset)}</td>
+    <td>${quantity == null ? '--' : esc(price(quantity))}</td>
+    <td>${price(entry)}</td>
+    <td>${price(current)}</td>
+    <td class="bad">${price(stop)}</td>
+    <td class="good">${price(target)}</td>
+    <td>${money(pnl)}</td>
+   </tr>
+  `;
+ }).join('');
+}
+
+function renderRecentOrders(orders){
+ if(!Array.isArray(orders) || !orders.length) return;
+
+ if(!$('history').dataset.loaded){
+  $('history').innerHTML = orders.map(renderHistoryRow).join('');
+ }
+}
+
+function renderHistoryRow(t){
+ const date = t.created_at || t.executed_at || t.time || t.timestamp;
+ const asset = t.asset || t.symbol || '--';
+ const side = t.side || t.action || '--';
+ const executionPrice = t.execution_price ?? t.price ?? t.entry_price;
+ const quantity = t.quantity ?? t.qty;
+ const pnl = t.realized_pnl_usd ?? t.net_pnl_usd ?? t.pnl_usd;
+ const reason = t.exit_reason || t.reason || '--';
+
+ return `
+  <tr>
+   <td>${esc(formatDate(date))}</td>
+   <td>${esc(asset)}</td>
+   <td>${esc(side)}</td>
+   <td>${price(executionPrice)}</td>
+   <td>${price(quantity)}</td>
+   <td>${money(pnl)}</td>
+   <td>${esc(reason)}</td>
+  </tr>
+ `;
+}
+
+function formatDate(value){
+ if(value == null) return '--';
+
+ if(typeof value === 'number'){
+  const d = new Date(value > 1e12 ? value : value*1000);
+  return Number.isNaN(d.getTime()) ? '--' : d.toLocaleString('pt-BR');
+ }
+
+ const d = new Date(value);
+ return Number.isNaN(d.getTime())
+  ? String(value).replace('T',' ').slice(0,19)
+  : d.toLocaleString('pt-BR');
+}
+
+/* ---------------------------
+   Histórico DRY-RUN
+---------------------------- */
+
+function findArray(data,keys){
+ for(const key of keys){
+  if(Array.isArray(data?.[key])) return data[key];
+ }
+ return [];
+}
+
+async function refreshHistory(){
+ try{
+  const data = await api('/api/dry-run/history');
+
+  const executions = findArray(data,[
+   'executions','trades','history','records','items'
+  ]);
+
+  $('history').dataset.loaded = '1';
+
+  $('history').innerHTML = executions.length
+   ? executions.map(renderHistoryRow).join('')
+   : '<tr><td colspan="7" class="empty">Nenhuma execução registrada</td></tr>';
+
+ }catch(error){
+  $('history').dataset.loaded = '';
+  $('history').innerHTML =
+   `<tr><td colspan="7" class="empty">Histórico indisponível: ${esc(error.message)}</td></tr>`;
+ }
+}
+
+/* ---------------------------
+   Mercados
+---------------------------- */
+
+async function refreshMarkets(){
+ try{
+  const data = await api('/api/markets');
+  const markets = Array.isArray(data) ? data : (data.markets || []);
+
+  $('markets').innerHTML = markets.map(x=>`
+   <tr>
+    <td>${esc(x.symbol || x.asset || '--')}</td>
+    <td>${x.price == null ? esc(x.error || '--') : price(x.price)}</td>
+    <td class="${
+     x.signal === 'COMPRA' ? 'good' :
+     x.signal === 'VENDA' ? 'bad' : 'warn'
+    }">${esc(x.signal || x.decision || '--')}</td>
+    <td>${x.rsi == null ? '--' : price(x.rsi)}</td>
+   </tr>
+  `).join('') || '<tr><td colspan="4">Sem dados</td></tr>';
+
+ }catch(error){
+  $('markets').innerHTML =
+   `<tr><td colspan="4">Mercados indisponíveis: ${esc(error.message)}</td></tr>`;
+ }
+}
+
+/* ---------------------------
+   Diagnósticos da varredura
+---------------------------- */
+
+function renderDiagnostics(results){
+ if(!Array.isArray(results) || !results.length){
+  $('diagnostics').innerHTML =
+   '<div class="empty">A varredura não retornou diagnósticos por ativo.</div>';
+  return;
+ }
+
+ $('diagnostics').innerHTML = results.map(item=>{
+  const d = item.diagnostics || {};
+  const evaluation = d.evaluation || {};
+  const strategies = evaluation.strategies || {};
+  const trend = strategies.trend || {};
+  const regime = d.regime || {};
+
+  const approved = d.approved === true || item.status === 'SIMULATED_EXECUTED';
+  const tagClass = approved ? 'good' :
+   (item.status === 'ERROR' ? 'bad' : 'warn');
+
+  return `
+   <div class="asset-box">
+    <div class="asset-head">
+     <strong>${esc(item.asset || '--')}</strong>
+     <span class="tag ${tagClass}">${esc(item.status || 'SEM STATUS')}</span>
+    </div>
+
+    <div class="cards">
+     <div class="info-card">
+      <div class="k">Decisão</div>
+      <div class="v">${esc(item.decision || d.decision || '--')}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Motivo</div>
+      <div class="v">${esc(item.reason || d.reason || '--')}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Regime</div>
+      <div class="v">${esc(regime.regime || '--')}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Confiança do regime</div>
+      <div class="v">${regime.confidence == null ? '--' : pct(regime.confidence)}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Operações no backtest</div>
+      <div class="v">${trend.total_trades ?? '--'}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Folds positivos</div>
+      <div class="v">${trend.positive_folds ?? '--'} / ${trend.folds_with_trades ?? '--'}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Retorno da estratégia</div>
+      <div class="v">${trend.total_return_pct == null ? '--' : Number(trend.total_return_pct).toFixed(4)+'%'}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Drawdown máximo</div>
+      <div class="v">${trend.max_drawdown_pct == null ? '--' : Number(trend.max_drawdown_pct).toFixed(4)+'%'}</div>
+     </div>
+     <div class="info-card">
+      <div class="k">Profit factor</div>
+      <div class="v">${trend.profit_factor == null ? '--' : Number(trend.profit_factor).toFixed(4)}</div>
+     </div>
+    </div>
+   </div>
+  `;
+ }).join('');
+}
+
+function renderScanResponse(data){
+ lastScan = data;
+
+ const results = Array.isArray(data.results) ? data.results : [];
+ renderDiagnostics(results);
+
+ const count = Number(data.new_simulated_executions ?? 0);
+ const approved = results.filter(x=>
+  x.status === 'SIMULATED_EXECUTED' || x.status === 'EXECUTED'
+ ).length;
+ const rejected = results.filter(x=>
+  x.status === 'NOT_APPROVED'
+ ).length;
+ const errors = results.filter(x=>x.status === 'ERROR').length;
+
+ $('scanSummary').innerHTML = `
+  <div class="cards">
+   <div class="info-card">
+    <div class="k">Estado da varredura</div>
+    <div class="v">${esc(data.status || '--')}</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Novas execuções simuladas</div>
+    <div class="v">${count}</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Ativos analisados</div>
+    <div class="v">${results.length}</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Execuções aprovadas</div>
+    <div class="v good">${approved}</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Não aprovados</div>
+    <div class="v warn">${rejected}</div>
+   </div>
+   <div class="info-card">
+    <div class="k">Erros</div>
+    <div class="v ${errors ? 'bad' : ''}">${errors}</div>
+   </div>
+  </div>
+ `;
+
+ $('scanRaw').hidden = false;
+ $('scanRaw').textContent = JSON.stringify(data,null,2);
+}
+
+/* ---------------------------
+   Atualização geral
+---------------------------- */
+
+async function refreshStatus(){
+ const status = await api('/api/dry-run/status');
+
+ renderStatus(status);
+
+ $('connection').textContent = 'SERVIDOR ONLINE';
+ $('connection').className = 'pill good';
+
+ return status;
 }
 
 async function refresh(){
  try{
-  const [s,w,m,h]=await Promise.all([
-   api('/api/status'),
-   api('/api/simulation'),
-   api('/api/markets'),
-   api('/api/history')
-  ]);
-
-  $('connection').textContent='SERVIDOR ONLINE';
-  $('connection').className='pill good';
-
-  $('cash').textContent=money(w.cash_usd);
-  $('equity').textContent=money(w.equity_usd);
-  $('profit').textContent=money(w.profit_usd);
-  $('profit').className='value '+(Number(w.profit_usd)>=0?'good':'bad');
-
-  $('botstate').textContent=s.simulation_running?'ATIVO':'PARADO';
-  $('botstate').className='value '+(s.simulation_running?'good':'warn');
-
-  $('markets').innerHTML=(m||[]).map(x=>`
-   <tr>
-    <td>${esc(x.symbol)}</td>
-    <td>${x.price==null?esc(x.error||'--'):Number(x.price).toFixed(6)}</td>
-    <td class="${x.signal==='COMPRA'?'good':x.signal==='VENDA'?'bad':'warn'}">${esc(x.signal||'--')}</td>
-    <td>${x.rsi==null?'--':Number(x.rsi).toFixed(1)}</td>
-   </tr>
-  `).join('')||'<tr><td colspan="4">Sem dados</td></tr>';
-
-  $('positions').innerHTML=(w.positions||[]).map(p=>`
-   <tr>
-    <td>${esc(p.symbol)}</td>
-    <td>${Number(p.quantity).toFixed(8)}</td>
-    <td>${money(p.cost_usd)}</td>
-    <td>${p.current_price==null?'--':Number(p.current_price).toFixed(6)}</td>
-   </tr>
-  `).join('')||'<tr><td colspan="4">Nenhuma posição aberta</td></tr>';
-
-  $('history').innerHTML=(h.trades||[]).map(t=>`
-   <tr>
-    <td>${esc(String(t.created_at||'').replace('T',' ').slice(0,16))}</td>
-    <td>${esc(t.symbol||t.asset)}</td>
-    <td>${esc(t.side)}</td>
-    <td>${money(t.side==='COMPRA'?(t.net_usd??t.gross_usd):t.net_usd)}</td>
-    <td>${money(t.side==='COMPRA'?0:(t.realized_pnl_usd??t.pnl))}</td>
-    <td>${esc(t.reason)}</td>
-   </tr>
-  `).join('')||'<tr><td colspan="6">Sem operações</td></tr>';
-
- }catch(e){
-  $('connection').textContent='FALHA DE CONEXÃO';
-  $('connection').className='pill bad';
-  $('botstate').textContent='--';
+  await refreshStatus();
+ }catch(error){
+  $('connection').textContent = 'FALHA DE CONEXÃO';
+  $('connection').className = 'pill bad';
+  $('botstate').textContent = 'INDISPONÍVEL';
+  $('botstate').className = 'value bad';
+  setMessage('Falha ao consultar DRY-RUN: ' + error.message,'bad');
  }
+
+ await Promise.allSettled([
+  refreshHistory(),
+  refreshMarkets()
+ ]);
 }
 
-function esc(v){
- return String(v??'').replace(/[&<>"']/g,c=>({
-  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
- }[c]));
+/* ---------------------------
+   Token e varredura
+---------------------------- */
+
+function updateScanButton(){
+ $('scanBtn').disabled = !token();
 }
 
-async function validate(){
- try{
-  await api('/api/live/status');
-  setMessage('Token validado. Comandos de simulação liberados.','good');
-  ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=false);
- }catch(e){
-  setMessage(e.message,'bad');
-  ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true);
+$('saveToken').onclick = ()=>{
+ const value = $('token').value.trim();
+
+ if(!value){
+  setMessage('Informe o APP_TOKEN.','warn');
+  return;
  }
-}
 
-async function act(path){
+ sessionStorage.setItem(TOKEN_KEY,value);
+ updateScanButton();
+ setMessage('Token armazenado nesta sessão.','good');
+};
+
+$('clearToken').onclick = ()=>{
+ sessionStorage.removeItem(TOKEN_KEY);
+ $('token').value = '';
+ updateScanButton();
+ setMessage('Token removido desta sessão.','warn');
+};
+
+$('scanBtn').onclick = async ()=>{
+ if(!token()){
+  setMessage('Informe o APP_TOKEN antes de analisar.','warn');
+  return;
+ }
+
+ const confirmed = confirm(
+  'Executar uma varredura DRY-RUN? O motor poderá registrar execuções simuladas se encontrar sinais aprovados.'
+ );
+
+ if(!confirmed) return;
+
+ $('scanBtn').disabled = true;
+ setMessage('Executando varredura DRY-RUN...','warn');
+
  try{
-  setMessage('Executando comando...');
-  const d=await api(path,'POST');
-  setMessage(d.status||'Comando concluído','good');
+  const data = await api('/api/dry-run/scan','POST');
+
+  renderScanResponse(data);
+  setMessage(
+   'Varredura concluída: ' + (data.status || 'resultado recebido'),
+   'good'
+  );
+
   await refresh();
- }catch(e){
-  setMessage(e.message,'bad');
+
+ }catch(error){
+  setMessage('Falha na varredura: ' + error.message,'bad');
+ }finally{
+  updateScanButton();
  }
-}
-
-$('validate').onclick=()=>{
- const t=$('token').value.trim();
- if(!t){setMessage('Informe o APP_TOKEN.');return}
- sessionStorage.setItem('autotrader52_token',t);
- validate();
 };
 
-$('clearToken').onclick=()=>{
- sessionStorage.removeItem('autotrader52_token');
- $('token').value='';
- ['startBtn','stopBtn','scanBtn'].forEach(id=>$(id).disabled=true);
- setMessage('Token removido desta sessão.');
-};
+$('refreshBtn').onclick = refresh;
+$('reloadChart').onclick = loadCandles;
+$('asset').onchange = loadCandles;
+$('timeframe').onchange = loadCandles;
 
-$('startBtn').onclick=()=>act('/api/start');
-$('stopBtn').onclick=()=>act('/api/stop');
-$('scanBtn').onclick=()=>act('/api/scan');
-$('asset').onchange=loadCandles;
-$('timeframe').onchange=loadCandles;
-$('reloadChart').onclick=loadCandles;
+/* ---------------------------
+   Inicialização
+---------------------------- */
 
-$('token').value=token();
-if(token())validate();
+$('token').value = token();
+updateScanButton();
 
 initChart();
 loadCandles();
 refresh();
-setInterval(refresh,15000);
+
+setInterval(refresh,20000);
 setInterval(loadCandles,60000);
+
 </script>
 </body>
 </html>
