@@ -1,5 +1,5 @@
 """
-AutoTrader IA 5.8.3 — DRY-RUN isolado.
+AutoTrader IA 5.8.4 — DRY-RUN isolado.
 
 - Consulta somente dados publicos da Kraken.
 - Nao utiliza credenciais privadas.
@@ -7,6 +7,7 @@ AutoTrader IA 5.8.3 — DRY-RUN isolado.
 - Mantem ordens, posicoes e execucoes em tabelas DRY-RUN separadas.
 - Venda simulada somente quando existe posicao aberta.
 - Distingue sinal, execucao simulada e PnL realizado.
+- Implementa stop-loss de 2% e take-profit de 4% no DRY-RUN.
 - Nao habilita nem controla operacoes reais.
 """
 
@@ -15,20 +16,23 @@ import json
 import math
 import hmac
 import logging
+
 from datetime import datetime, timezone
 from typing import Optional
 
 import ccxt
+
 from fastapi import APIRouter, Header, HTTPException
 from psycopg import connect
 from psycopg.rows import dict_row
 
 from adaptive_engine_580 import EngineConfig, adaptive_decision
 
+
 logger = logging.getLogger("AutoTraderIA.DRY_RUN")
 router = APIRouter(tags=["DRY-RUN"])
 
-APP_VERSION = "5.8.3"
+APP_VERSION = "5.8.4"
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
@@ -53,6 +57,14 @@ DRY_RUN_MAX_ORDER_USD = min(
         float(os.getenv("DRY_RUN_MAX_ORDER_USD", "2.0"))
     )
 )
+
+# Protecao da posicao simulada.
+STOP_LOSS_PCT = 0.02
+TAKE_PROFIT_PCT = 0.04
+
+# Cotacoes com mais de 120 segundos nao sao aceitas.
+MAX_QUOTE_AGE_SECONDS = 120
+MAX_FUTURE_QUOTE_SECONDS = 30
 
 ASSETS = ("BTC", "ETH", "ADA", "SOL")
 
@@ -231,11 +243,12 @@ def db_connection():
 
 def initialize_dry_run_database():
     """
-    Migracao aditiva.
+    Migracoes aditivas.
 
     Cria as tabelas DRY-RUN caso ainda nao existam.
-    Nao apaga nem altera as colunas da tabela historica
-    dry_run_orders.
+
+    Adiciona os campos de stop-loss, take-profit e motivo
+    de saida sem apagar o historico existente.
     """
 
     with db_connection() as conn:
@@ -265,8 +278,6 @@ def initialize_dry_run_database():
             ON dry_run_orders(created_at DESC)
         """)
 
-        # Livro de posicoes exclusivo do DRY-RUN.
-        # Uma posicao aberta por ativo.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dry_run_positions (
                 asset TEXT PRIMARY KEY,
@@ -281,7 +292,6 @@ def initialize_dry_run_database():
             )
         """)
 
-        # Registro das execucoes simuladas.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dry_run_executions (
                 id BIGSERIAL PRIMARY KEY,
@@ -298,6 +308,39 @@ def initialize_dry_run_database():
                 executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+
+        # Migracoes aditivas para posicoes ja existentes.
+        conn.execute("""
+            ALTER TABLE dry_run_positions
+            ADD COLUMN IF NOT EXISTS stop_loss_price DOUBLE PRECISION
+        """)
+
+        conn.execute("""
+            ALTER TABLE dry_run_positions
+            ADD COLUMN IF NOT EXISTS take_profit_price DOUBLE PRECISION
+        """)
+
+        # Motivo da saida fica no registro da execucao.
+        conn.execute("""
+            ALTER TABLE dry_run_executions
+            ADD COLUMN IF NOT EXISTS exit_reason TEXT
+        """)
+
+        # Preenche os niveis de protecao de posicoes antigas
+        # que ainda estejam abertas.
+        conn.execute("""
+            UPDATE dry_run_positions
+            SET
+                stop_loss_price = entry_price * (1.0 - %s),
+                take_profit_price = entry_price * (1.0 + %s),
+                updated_at = NOW()
+            WHERE
+                stop_loss_price IS NULL
+                OR take_profit_price IS NULL
+        """, (
+            STOP_LOSS_PCT,
+            TAKE_PROFIT_PCT
+        ))
 
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_dry_run_executions_asset_time
@@ -332,10 +375,16 @@ def fetch_closed_candles(asset):
 
 def fetch_reference_price(asset, side):
     """
-    Cotacao publica observada depois da avaliacao do sinal.
+    Consulta cotacao publica atual.
 
-    Nao representa necessariamente o preco existente
-    no instante de fechamento do candle.
+    COMPRA utiliza ask.
+    VENDA utiliza bid.
+
+    Nao usa fallback para last, pois isso poderia produzir
+    uma execucao com preco inadequado para o lado da operacao.
+
+    Bloqueia cotacoes sem timestamp ou fora da janela
+    de atualidade definida.
     """
 
     ticker = public_exchange.fetch_ticker(
@@ -344,11 +393,10 @@ def fetch_reference_price(asset, side):
 
     if side == "COMPRA":
         candidate = ticker.get("ask")
-    else:
+    elif side == "VENDA":
         candidate = ticker.get("bid")
-
-    if candidate is None:
-        candidate = ticker.get("last")
+    else:
+        raise ValueError("lado_de_cotacao_invalido")
 
     price = finite_positive(
         candidate,
@@ -357,19 +405,41 @@ def fetch_reference_price(asset, side):
 
     ticker_timestamp = ticker.get("timestamp")
 
-    if ticker_timestamp:
+    if ticker_timestamp is None:
+        raise ValueError(
+            "cotacao_sem_timestamp_execucao_bloqueada"
+        )
 
-        price_time = datetime.fromtimestamp(
-            float(ticker_timestamp) / 1000,
-            tz=timezone.utc
-        ).isoformat()
+    timestamp_ms = finite_positive(
+        ticker_timestamp,
+        "timestamp_cotacao"
+    )
 
-    else:
-        price_time = now_iso()
+    quote_datetime = datetime.fromtimestamp(
+        timestamp_ms / 1000,
+        tz=timezone.utc
+    )
+
+    now = datetime.now(timezone.utc)
+
+    age_seconds = (
+        now - quote_datetime
+    ).total_seconds()
+
+    if age_seconds > MAX_QUOTE_AGE_SECONDS:
+        raise ValueError(
+            "cotacao_publica_desatualizada"
+        )
+
+    if age_seconds < -MAX_FUTURE_QUOTE_SECONDS:
+        raise ValueError(
+            "timestamp_cotacao_invalido_no_futuro"
+        )
 
     return {
         "price": price,
-        "price_time": price_time
+        "price_time": quote_datetime.isoformat(),
+        "quote_age_seconds": max(0.0, age_seconds)
     }
 
 
@@ -433,8 +503,90 @@ def serialize_position(position):
         "entry_price": position["entry_price"],
         "cost_basis_usd": position["cost_basis_usd"],
         "entry_fee_usd": position["entry_fee_usd"],
+        "stop_loss_price": position.get("stop_loss_price"),
+        "take_profit_price": position.get("take_profit_price"),
         "opened_at": position["opened_at"],
         "updated_at": position["updated_at"]
+    }
+
+
+def get_open_position(asset):
+    """
+    Leitura simples da posicao aberta.
+
+    A execucao efetiva continua protegida por advisory lock
+    e FOR UPDATE dentro de execute_simulated_trade().
+    """
+
+    with db_connection() as conn:
+
+        return conn.execute("""
+            SELECT *
+            FROM dry_run_positions
+            WHERE asset = %s
+        """, (
+            asset,
+        )).fetchone()
+
+
+def evaluate_position_protection(position, current_bid):
+    """
+    Verifica stop-loss e take-profit usando a cotacao bid.
+
+    O stop tem prioridade caso uma posicao esteja com niveis
+    inconsistentes ou ambos os limites sejam ultrapassados.
+
+    Esta verificacao usa cotacao pontual, nao OHLC intrabar.
+    """
+
+    if not position:
+        return None
+
+    bid = finite_positive(
+        current_bid,
+        "cotacao_bid"
+    )
+
+    stop_price = position.get("stop_loss_price")
+    target_price = position.get("take_profit_price")
+
+    if stop_price is None or target_price is None:
+        raise ValueError(
+            "posicao_sem_niveis_de_protecao"
+        )
+
+    stop_price = finite_positive(
+        stop_price,
+        "stop_loss_price"
+    )
+
+    target_price = finite_positive(
+        target_price,
+        "take_profit_price"
+    )
+
+    # Prioridade conservadora do stop.
+    if bid <= stop_price:
+        return {
+            "triggered": True,
+            "reason": "STOP_LOSS",
+            "trigger_price": stop_price,
+            "observed_bid": bid
+        }
+
+    if bid >= target_price:
+        return {
+            "triggered": True,
+            "reason": "TAKE_PROFIT",
+            "trigger_price": target_price,
+            "observed_bid": bid
+        }
+
+    return {
+        "triggered": False,
+        "reason": None,
+        "trigger_price": None,
+        "observed_bid": bid
     }
 
 
@@ -446,19 +598,22 @@ def execute_simulated_trade(
     signal_time,
     reference_price,
     price_time,
-    diagnostics
+    diagnostics,
+    exit_reason=None
 ):
     """
     Executa contabilmente apenas no livro DRY-RUN.
 
     COMPRA:
     - abre uma posicao simulada;
-    - registra quantidade, preco e taxa.
+    - registra quantidade, preco e taxa;
+    - grava stop-loss e take-profit.
 
     VENDA:
     - exige posicao aberta;
     - fecha integralmente a posicao;
-    - calcula PnL liquido estimado.
+    - calcula PnL liquido estimado;
+    - registra o motivo da saida.
 
     Nenhuma ordem e enviada a exchange.
     """
@@ -477,7 +632,8 @@ def execute_simulated_trade(
         "slippage_rate": DRY_RUN_SLIPPAGE_RATE,
         "fee_rate_per_side": FEE_RATE,
         "execution_model": "simulated_immediate_fill",
-        "real_exchange_order_sent": False
+        "real_exchange_order_sent": False,
+        "exit_reason": exit_reason
     }
 
     report_json = json.dumps(
@@ -490,7 +646,6 @@ def execute_simulated_trade(
     with db_connection() as conn:
 
         # Bloqueio transacional por ativo.
-        # Evita duas compras ou vendas simultaneas do mesmo ativo.
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             (f"autotrader_dry_run:{asset}",)
@@ -524,7 +679,6 @@ def execute_simulated_trade(
             asset,
         )).fetchone()
 
-        # Nao permite comprar novamente enquanto existe posicao aberta.
         if side == "COMPRA" and position:
 
             return {
@@ -533,7 +687,6 @@ def execute_simulated_trade(
                 "position": serialize_position(position)
             }
 
-        # Venda sem compra anterior e bloqueada.
         if side == "VENDA" and not position:
 
             return {
@@ -559,9 +712,30 @@ def execute_simulated_trade(
 
             realized_pnl = None
 
+            stop_loss_price = (
+                execution_price * (1.0 - STOP_LOSS_PCT)
+            )
+
+            take_profit_price = (
+                execution_price * (1.0 + TAKE_PROFIT_PCT)
+            )
+
+            report["risk_management"] = {
+                "stop_loss_pct": STOP_LOSS_PCT,
+                "take_profit_pct": TAKE_PROFIT_PCT,
+                "stop_loss_price": stop_loss_price,
+                "take_profit_price": take_profit_price
+            }
+
+            report_json = json.dumps(
+                safe_json(report),
+                ensure_ascii=False,
+                allow_nan=False,
+                default=str
+            )
+
         else:
 
-            # Fecha a quantidade inteira da posicao.
             quantity = finite_positive(
                 position["quantity"],
                 "quantidade_posicao"
@@ -583,6 +757,9 @@ def execute_simulated_trade(
                 position["cost_basis_usd"],
                 position["entry_fee_usd"]
             )
+
+            stop_loss_price = None
+            take_profit_price = None
 
         row = conn.execute("""
             INSERT INTO dry_run_orders(
@@ -642,11 +819,12 @@ def execute_simulated_trade(
                 notional_usd,
                 fee_usd,
                 slippage_rate,
-                realized_pnl_usd
+                realized_pnl_usd,
+                exit_reason
             )
             VALUES(
                 %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s
             )
         """, (
             order_id,
@@ -658,7 +836,8 @@ def execute_simulated_trade(
             notional_usd,
             fee_usd,
             DRY_RUN_SLIPPAGE_RATE,
-            realized_pnl
+            realized_pnl,
+            exit_reason if side == "VENDA" else None
         ))
 
         if side == "COMPRA":
@@ -671,10 +850,13 @@ def execute_simulated_trade(
                     entry_price,
                     cost_basis_usd,
                     entry_fee_usd,
-                    entry_order_id
+                    entry_order_id,
+                    stop_loss_price,
+                    take_profit_price
                 )
                 VALUES(
-                    %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s
                 )
             """, (
                 asset,
@@ -683,7 +865,9 @@ def execute_simulated_trade(
                 execution_price,
                 notional_usd,
                 fee_usd,
-                order_id
+                order_id,
+                stop_loss_price,
+                take_profit_price
             ))
 
         else:
@@ -718,6 +902,9 @@ def execute_simulated_trade(
             round(realized_pnl, 8)
             if realized_pnl is not None
             else None
+        ),
+        "exit_reason": (
+            exit_reason if side == "VENDA" else None
         ),
         "message": (
             "Execucao contabilizada somente no livro DRY-RUN. "
@@ -765,6 +952,8 @@ def dry_run_status(
                 entry_price,
                 cost_basis_usd,
                 entry_fee_usd,
+                stop_loss_price,
+                take_profit_price,
                 opened_at,
                 updated_at
             FROM dry_run_positions
@@ -801,6 +990,8 @@ def dry_run_status(
         "max_order_usd": DRY_RUN_MAX_ORDER_USD,
         "fee_rate_per_side": FEE_RATE,
         "slippage_rate_per_side": DRY_RUN_SLIPPAGE_RATE,
+        "stop_loss_pct": STOP_LOSS_PCT,
+        "take_profit_pct": TAKE_PROFIT_PCT,
         "total_records": count,
         "total_simulated_executions": executed_count,
         "realized_pnl_usd": float(
@@ -811,8 +1002,9 @@ def dry_run_status(
         "time": now_iso(),
         "note": (
             "PnL realizado considera somente posicoes fechadas "
-            "pelo livro DRY-RUN. Intencoes antigas nao sao "
-            "convertidas retroativamente em execucoes."
+            "pelo livro DRY-RUN. Stop-loss e take-profit sao "
+            "verificados durante as varreduras. Intencoes antigas "
+            "nao sao convertidas retroativamente em execucoes."
         )
     }
 
@@ -852,6 +1044,77 @@ def dry_run_scan(
 
                 continue
 
+            signal_time = int(
+                candles[-1]["time"]
+            )
+
+            # -------------------------------------------------
+            # 1. Verifica primeiro se existe posicao aberta.
+            # -------------------------------------------------
+
+            position = get_open_position(asset)
+
+            protection = None
+            quote = None
+
+            if position:
+
+                # Para fechar uma posicao, utiliza o BID.
+                quote = fetch_reference_price(
+                    asset,
+                    "VENDA"
+                )
+
+                protection = evaluate_position_protection(
+                    position,
+                    quote["price"]
+                )
+
+                # Stop e alvo possuem prioridade sobre o sinal.
+                if protection and protection["triggered"]:
+
+                    protection_diagnostics = {
+                        "risk_management": {
+                            "trigger": protection["reason"],
+                            "trigger_price": protection["trigger_price"],
+                            "observed_bid": protection["observed_bid"],
+                            "stop_loss_price": position["stop_loss_price"],
+                            "take_profit_price": position["take_profit_price"],
+                            "stop_loss_pct": STOP_LOSS_PCT,
+                            "take_profit_pct": TAKE_PROFIT_PCT,
+                            "quote_age_seconds": quote["quote_age_seconds"]
+                        }
+                    }
+
+                    execution = execute_simulated_trade(
+                        asset=asset,
+                        side="VENDA",
+                        strategy="risk_management",
+                        regime_name="protection_exit",
+                        signal_time=signal_time,
+                        reference_price=quote["price"],
+                        price_time=quote["price_time"],
+                        diagnostics=protection_diagnostics,
+                        exit_reason=protection["reason"]
+                    )
+
+                    if execution["status"] == "SIMULATED_EXECUTED":
+                        created += 1
+
+                    results.append({
+                        "asset": asset,
+                        "decision": "VENDA",
+                        "status": execution["status"],
+                        "protection_triggered": protection["reason"],
+                        **execution
+                    })
+
+                    continue
+
+            # -------------------------------------------------
+            # 2. Avalia o motor adaptativo.
+            # -------------------------------------------------
+
             decision = adaptive_decision(
                 candles,
                 config
@@ -884,6 +1147,7 @@ def dry_run_scan(
                         "reason",
                         "estrategia_nao_aprovada"
                     ),
+                    "position_protection_checked": bool(position),
                     "diagnostics": diagnostics
                 })
 
@@ -900,19 +1164,25 @@ def dry_run_scan(
                         "reason",
                         "sem_sinal_atual"
                     ),
+                    "position_protection_checked": bool(position),
+                    "protection_triggered": False,
                     "diagnostics": diagnostics
                 })
 
                 continue
 
-            quote = fetch_reference_price(
-                asset,
-                side
-            )
+            # -------------------------------------------------
+            # 3. Obtem cotacao adequada ao lado da operacao.
+            # -------------------------------------------------
 
-            signal_time = int(
-                candles[-1]["time"]
-            )
+            if side == "VENDA" and position and quote:
+                # Reutiliza o BID ja consultado para protecao.
+                execution_quote = quote
+            else:
+                execution_quote = fetch_reference_price(
+                    asset,
+                    side
+                )
 
             regime_data = decision.get("regime")
 
@@ -929,9 +1199,17 @@ def dry_run_scan(
                 strategy=decision.get("strategy"),
                 regime_name=regime_name,
                 signal_time=signal_time,
-                reference_price=quote["price"],
-                price_time=quote["price_time"],
-                diagnostics=diagnostics
+                reference_price=execution_quote["price"],
+                price_time=execution_quote["price_time"],
+                diagnostics={
+                    **diagnostics,
+                    "quote_age_seconds": execution_quote["quote_age_seconds"]
+                },
+                exit_reason=(
+                    "ADAPTIVE_SELL_SIGNAL"
+                    if side == "VENDA"
+                    else None
+                )
             )
 
             if execution["status"] == "SIMULATED_EXECUTED":
@@ -940,6 +1218,7 @@ def dry_run_scan(
             results.append({
                 "asset": asset,
                 "decision": side,
+                "position_protection_checked": bool(position),
                 **execution,
                 "diagnostics": diagnostics
             })
@@ -969,7 +1248,9 @@ def dry_run_scan(
         "time": now_iso(),
         "warning": (
             "Execucoes sao contabilizacoes internas simuladas; "
-            "nenhuma ordem real foi enviada a Kraken."
+            "nenhuma ordem real foi enviada a Kraken. "
+            "Stop-loss e take-profit dependem da cotacao publica "
+            "observada durante cada varredura."
         )
     }
 
@@ -1014,6 +1295,7 @@ def dry_run_history(
                 e.fee_usd AS executed_fee_usd,
                 e.slippage_rate,
                 e.realized_pnl_usd,
+                e.exit_reason,
                 e.executed_at
             FROM dry_run_orders o
             LEFT JOIN dry_run_executions e
@@ -1032,6 +1314,8 @@ def dry_run_history(
                 entry_price,
                 cost_basis_usd,
                 entry_fee_usd,
+                stop_loss_price,
+                take_profit_price,
                 opened_at,
                 updated_at
             FROM dry_run_positions
@@ -1050,6 +1334,7 @@ def dry_run_history(
         "note": (
             "SIMULATED_INTENT representa somente registro historico "
             "de intencao. SIMULATED_EXECUTED representa execucao "
-            "contabilizada no livro DRY-RUN, nunca uma ordem real."
+            "contabilizada no livro DRY-RUN, nunca uma ordem real. "
+            "exit_reason identifica saidas por stop, alvo ou sinal."
         )
     }
