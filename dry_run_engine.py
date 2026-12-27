@@ -1,5 +1,5 @@
 """
-AutoTrader IA 5.8.4 — DRY-RUN isolado.
+AutoTrader IA 5.9.0 — DRY-RUN isolado.
 
 - Consulta somente dados publicos da Kraken.
 - Nao utiliza credenciais privadas.
@@ -26,13 +26,13 @@ from fastapi import APIRouter, Header, HTTPException
 from psycopg import connect
 from psycopg.rows import dict_row
 
-from adaptive_engine_580 import EngineConfig, adaptive_decision
+from adaptive_engine_590 import EngineConfig, adaptive_decision
 
 
 logger = logging.getLogger("AutoTraderIA.DRY_RUN")
 router = APIRouter(tags=["DRY-RUN"])
 
-APP_VERSION = "5.8.4"
+APP_VERSION = "5.9.0"
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
@@ -1112,7 +1112,7 @@ def dry_run_scan(
                     continue
 
             # -------------------------------------------------
-            # 2. Avalia o motor adaptativo.
+            # 2. Avalia o motor adaptativo 5.9.0.
             # -------------------------------------------------
 
             decision = adaptive_decision(
