@@ -26,13 +26,47 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Instalar SDK Android
+      # Não usar android-actions/setup-android.
+      # O SDK já vem instalado no runner Ubuntu do GitHub.
+      - name: Configurar Android SDK diretamente
+        shell: bash
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          set -e
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK não encontrado em: $SDK_ROOT"
+            exit 1
+          fi
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager não encontrado em $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+
+          echo "Android SDK: $SDK_ROOT"
+          echo "SDK Manager: $SDKMANAGER"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          # Aceitar licenças sem esconder erros do sdkmanager.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
+          set -o pipefail
+
+          # Instalar somente pacotes existentes e necessários.
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
 
       - name: Configurar Gradle 8.9
         uses: gradle/actions/setup-gradle@v5
@@ -40,7 +74,10 @@ jobs:
           gradle-version: '8.9'
 
       - name: Criar estrutura Android
+        shell: bash
         run: |
+          set -e
+
           mkdir -p app/src/main/java/com/autotraderia/app52
 
           cat > settings.gradle <<'EOF'
@@ -140,7 +177,6 @@ jobs:
           import android.webkit.WebResourceRequest;
           import android.webkit.SslErrorHandler;
           import android.net.http.SslError;
-          import android.graphics.Bitmap;
           import android.view.View;
           import android.view.Window;
           import android.view.WindowManager;
@@ -254,6 +290,7 @@ jobs:
 
       - name: Verificar arquivos Android
         run: |
+          set -e
           test -s settings.gradle
           test -s build.gradle
           test -s app/build.gradle
@@ -266,6 +303,7 @@ jobs:
 
       - name: Verificar APK gerado
         run: |
+          set -e
           test -s app/build/outputs/apk/debug/app-debug.apk
           ls -lh app/build/outputs/apk/debug/app-debug.apk
 
