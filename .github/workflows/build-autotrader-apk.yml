@@ -1,3 +1,4 @@
+
 name: Build AutoTrader IA APK 5.8.4
 
 on:
@@ -30,9 +31,8 @@ jobs:
 
       - name: Instalar SDK Android
         run: |
-          sdkmanager "platform-tools"
-          sdkmanager "platforms;android-35"
-          sdkmanager "build-tools;35.0.0"
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: Configurar Gradle 8.9
         uses: gradle/actions/setup-gradle@v5
@@ -194,25 +194,13 @@ jobs:
                           WebView view,
                           WebResourceRequest request
                       ) {
-                          String scheme = request.getUrl()
-                              .getScheme();
-
-                          String host = request.getUrl()
-                              .getHost();
+                          String scheme = request.getUrl().getScheme();
+                          String host = request.getUrl().getHost();
 
                           return !(
                               "https".equalsIgnoreCase(scheme)
                               && ALLOWED_HOST.equalsIgnoreCase(host)
                           );
-                      }
-
-                      @Override
-                      public void onPageStarted(
-                          WebView view,
-                          String url,
-                          Bitmap favicon
-                      ) {
-                          super.onPageStarted(view, url, favicon);
                       }
 
                       @Override
@@ -237,6 +225,7 @@ jobs:
               @Override
               protected void onSaveInstanceState(Bundle outState) {
                   super.onSaveInstanceState(outState);
+
                   if (webView != null) {
                       webView.saveState(outState);
                   }
@@ -257,10 +246,19 @@ jobs:
                       webView.destroy();
                       webView = null;
                   }
+
                   super.onDestroy();
               }
           }
           EOF
+
+      - name: Verificar arquivos Android
+        run: |
+          test -s settings.gradle
+          test -s build.gradle
+          test -s app/build.gradle
+          test -s app/src/main/AndroidManifest.xml
+          test -s app/src/main/java/com/autotraderia/app52/MainActivity.java
 
       - name: Compilar APK
         run: |
