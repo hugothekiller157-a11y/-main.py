@@ -1,4 +1,3 @@
-
 import os
 import json
 import math
@@ -39,6 +38,9 @@ ASSETS = ["BTC", "ETH", "ADA", "SOL"]
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
 INITIAL_CAPITAL_BRL = float(os.getenv("INITIAL_CAPITAL_BRL", "100"))
 FEE_PERCENT = float(os.getenv("FEE_PERCENT", "0.0026"))
+
+# PADRONIZAÇÃO: scanner e diagnóstico utilizam 500 candles.
+ANALYSIS_CANDLE_LIMIT = 500
 
 # TRAVA PERMANENTE: esta compilacao nao permite trading real.
 LIVE_TRADING_ENABLED = False
@@ -137,12 +139,11 @@ def db_execute(query, params=None, fetch=None):
                     if fetch == "all":
                         return cur.fetchall()
                     return cur.rowcount
-        except (OperationalError, InterfaceError) as exc:
+        except (OperationalError, InterfaceError):
             if attempt + 1 >= attempts:
                 raise
             logger.warning(
-                "Conexao Neon caiu durante leitura; repetindo uma vez (%s).",
-                type(exc).__name__
+                "Conexao Neon caiu durante leitura; repetindo uma vez."
             )
 
 
@@ -575,7 +576,12 @@ def calculate_rsi(values, period=14):
     return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
 
-def fetch_closed_candles(asset, timeframe=None, limit=230):
+# PADRONIZAÇÃO: por padrão, busca 500 candles na Kraken.
+def fetch_closed_candles(
+    asset,
+    timeframe=None,
+    limit=ANALYSIS_CANDLE_LIMIT
+):
     rows = public_exchange.fetch_ohlcv(
         symbol_for(asset),
         timeframe=timeframe or TIMEFRAME,
@@ -598,7 +604,11 @@ def fetch_closed_candles(asset, timeframe=None, limit=230):
 
 
 def analyze_market(asset):
-    candles = fetch_closed_candles(asset, limit=230)
+    # PADRONIZAÇÃO: scanner principal usa os mesmos 500 do DRY-RUN.
+    candles = fetch_closed_candles(
+        asset,
+        limit=ANALYSIS_CANDLE_LIMIT
+    )
 
     if len(candles) < 201:
         raise RuntimeError(
@@ -1712,9 +1722,10 @@ def adaptive_status():
 
     for asset in ASSETS:
         try:
+            # PADRONIZAÇÃO: diagnóstico usa a mesma constante de 500.
             candles = fetch_closed_candles(
                 asset,
-                limit=500
+                limit=ANALYSIS_CANDLE_LIMIT
             )
 
             config = EngineConfig(
