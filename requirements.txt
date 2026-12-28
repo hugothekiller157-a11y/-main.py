@@ -1,5 +1,4 @@
-
 fastapi
 uvicorn[standard]
 ccxt
-psycopg[binary,pool]
+psycopg[binary,pool]>=3.3.0,<4.0
