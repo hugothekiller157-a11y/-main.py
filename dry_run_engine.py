@@ -5,9 +5,10 @@ AutoTrader IA 5.9.0 — DRY-RUN isolado.
 - Nao utiliza credenciais privadas.
 - Nao envia, altera ou cancela ordens.
 - Mantem ordens, posicoes e execucoes em tabelas DRY-RUN separadas.
-- Venda simulada somente quando existe posicao aberta.
-- Distingue sinal, execucao simulada e PnL realizado.
-- Implementa stop-loss de 2% e take-profit de 4% no DRY-RUN.
+- Entradas pendentes sao contabilizadas na abertura do candle seguinte.
+- Stop-loss/take-profit usam OHLC, com gaps conservadores e stop prioritario.
+- Slippage adverso e taxas sao aplicados uma unica vez por execucao.
+- Estado de scanner e sinais pendentes sao persistidos no banco.
 - Nao habilita nem controla operacoes reais.
 """
 
@@ -26,6 +27,7 @@ from fastapi import APIRouter, Header, HTTPException
 from psycopg import connect
 from psycopg.rows import dict_row
 
+
 from adaptive_engine_590 import EngineConfig, adaptive_decision
 
 
@@ -37,40 +39,24 @@ APP_VERSION = "5.9.0"
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
 
-FEE_RATE = max(
-    0.0,
-    float(os.getenv("FEE_PERCENT", "0.0026"))
-)
-
+FEE_RATE = max(0.0, float(os.getenv("FEE_PERCENT", "0.0026")))
 DRY_RUN_SLIPPAGE_RATE = min(
     0.01,
-    max(
-        0.0,
-        float(os.getenv("DRY_RUN_SLIPPAGE_RATE", "0.0005"))
-    )
+    max(0.0, float(os.getenv("DRY_RUN_SLIPPAGE_RATE", "0.0005")))
 )
-
 DRY_RUN_MAX_ORDER_USD = min(
     2.0,
-    max(
-        0.25,
-        float(os.getenv("DRY_RUN_MAX_ORDER_USD", "2.0"))
-    )
+    max(0.25, float(os.getenv("DRY_RUN_MAX_ORDER_USD", "2.0")))
 )
 
-# Protecao da posicao simulada.
 STOP_LOSS_PCT = 0.02
 TAKE_PROFIT_PCT = 0.04
-
-# Cotacoes com mais de 120 segundos nao sao aceitas.
 MAX_QUOTE_AGE_SECONDS = 120
 MAX_FUTURE_QUOTE_SECONDS = 30
-
 ASSETS = ("BTC", "ETH", "ADA", "SOL")
+CANDLE_LIMIT = 500
+MIN_CANDLES = 200
 
-
-# Cliente exclusivamente publico.
-# Nao configurar API key ou secret.
 public_exchange = ccxt.kraken({
     "enableRateLimit": True,
     "timeout": 20000
@@ -86,131 +72,73 @@ def finite_positive(value, field_name):
         number = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{field_name}_invalido")
-
     if not math.isfinite(number) or number <= 0:
         raise ValueError(f"{field_name}_invalido")
-
     return number
 
 
 def require_token(token: Optional[str]):
-    """
-    Valida APP_TOKEN sem registrar o token em logs ou respostas.
-    """
-
     expected_token = os.getenv("APP_TOKEN", "").strip()
     received_token = (token or "").strip()
 
     if not expected_token:
-        raise HTTPException(
-            503,
-            "APP_TOKEN nao configurado no Render."
-        )
-
+        raise HTTPException(503, "APP_TOKEN nao configurado no Render.")
     if not received_token:
-        raise HTTPException(
-            401,
-            "Cabecalho X-App-Token ausente."
-        )
-
-    if not hmac.compare_digest(
-        received_token,
-        expected_token
-    ):
-        raise HTTPException(
-            401,
-            "APP_TOKEN invalido."
-        )
+        raise HTTPException(401, "Cabecalho X-App-Token ausente.")
+    if not hmac.compare_digest(received_token, expected_token):
+        raise HTTPException(401, "APP_TOKEN invalido.")
 
 
 def safe_json(value):
-    """
-    Remove valores nao finitos para compatibilidade com JSON e JSONB.
-    """
-
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-
     if isinstance(value, dict):
-        return {
-            str(key): safe_json(item)
-            for key, item in value.items()
-        }
-
+        return {str(k): safe_json(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [
-            safe_json(item)
-            for item in value
-        ]
-
+        return [safe_json(v) for v in value]
     return value
 
 
-def diagnostic_summary(decision):
-    """
-    Extrai diagnosticos do motor adaptativo sem alterar
-    criterios de aprovacao ou sinais.
-    """
+def json_dump(value):
+    return json.dumps(
+        safe_json(value),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=str
+    )
 
+
+def diagnostic_summary(decision):
     if not isinstance(decision, dict):
         return {}
 
     evaluation = decision.get("evaluation")
-
     if not isinstance(evaluation, dict):
         evaluation = {}
 
     strategies_data = evaluation.get("strategies", {})
-
     if not isinstance(strategies_data, dict):
         strategies_data = {}
 
     metric_keys = (
-        "approved",
-        "reason",
-        "total_trades",
-        "positive_folds",
-        "folds_with_trades",
-        "total_return_pct",
-        "max_drawdown_pct",
-        "max_fold_drawdown_pct",
-        "expectancy",
-        "profit_factor",
-        "drawdown_method",
-        "parameter_optimization"
+        "approved", "reason", "total_trades", "positive_folds",
+        "folds_with_trades", "total_return_pct", "max_drawdown_pct",
+        "max_fold_drawdown_pct", "expectancy", "profit_factor",
+        "drawdown_method", "parameter_optimization"
     )
 
     strategy_diagnostics = {}
-
     for strategy_name, strategy_data in strategies_data.items():
-
         if not isinstance(strategy_data, dict):
             continue
-
         summary = {
             key: strategy_data.get(key)
             for key in metric_keys
             if key in strategy_data
         }
-
         folds = strategy_data.get("folds")
-
-        if isinstance(folds, list):
-            summary["folds"] = safe_json(folds)
-        else:
-            summary["folds"] = []
-
+        summary["folds"] = safe_json(folds) if isinstance(folds, list) else []
         strategy_diagnostics[str(strategy_name)] = summary
-
-    evaluation_summary = {
-        "approved": evaluation.get("approved"),
-        "reason": evaluation.get("reason"),
-        "best_strategy": evaluation.get("best_strategy"),
-        "validation": safe_json(
-            evaluation.get("validation")
-        ),
-        "strategies": strategy_diagnostics
-    }
 
     return safe_json({
         "approved": decision.get("approved"),
@@ -219,40 +147,29 @@ def diagnostic_summary(decision):
         "strategy": decision.get("strategy"),
         "confidence": decision.get("confidence"),
         "regime": decision.get("regime"),
-        "evaluation": evaluation_summary
+        "evaluation": {
+            "approved": evaluation.get("approved"),
+            "reason": evaluation.get("reason"),
+            "best_strategy": evaluation.get("best_strategy"),
+            "validation": safe_json(evaluation.get("validation")),
+            "strategies": strategy_diagnostics
+        }
     })
 
 
 def db_connection():
-    database_url = os.getenv(
-        "DATABASE_URL",
-        ""
-    ).strip()
-
+    database_url = os.getenv("DATABASE_URL", "").strip()
     if not database_url:
-        raise HTTPException(
-            503,
-            "DATABASE_URL nao configurada."
-        )
-
-    return connect(
-        database_url,
-        row_factory=dict_row
-    )
+        raise HTTPException(503, "DATABASE_URL nao configurada.")
+    return connect(database_url, row_factory=dict_row)
 
 
 def initialize_dry_run_database():
     """
-    Migracoes aditivas.
-
-    Cria as tabelas DRY-RUN caso ainda nao existam.
-
-    Adiciona os campos de stop-loss, take-profit e motivo
-    de saida sem apagar o historico existente.
+    Migracoes exclusivamente aditivas. Nenhuma tabela ou linha historica
+    existente e apagada.
     """
-
     with db_connection() as conn:
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dry_run_orders (
                 id BIGSERIAL PRIMARY KEY,
@@ -272,12 +189,10 @@ def initialize_dry_run_database():
                 UNIQUE(asset, signal_time, side)
             )
         """)
-
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_dry_run_orders_created
             ON dry_run_orders(created_at DESC)
         """)
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dry_run_positions (
                 asset TEXT PRIMARY KEY,
@@ -291,7 +206,6 @@ def initialize_dry_run_database():
                 entry_order_id BIGINT NOT NULL
             )
         """)
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dry_run_executions (
                 id BIGSERIAL PRIMARY KEY,
@@ -309,132 +223,133 @@ def initialize_dry_run_database():
             )
         """)
 
-        # Migracoes aditivas para posicoes ja existentes.
         conn.execute("""
             ALTER TABLE dry_run_positions
             ADD COLUMN IF NOT EXISTS stop_loss_price DOUBLE PRECISION
         """)
-
         conn.execute("""
             ALTER TABLE dry_run_positions
             ADD COLUMN IF NOT EXISTS take_profit_price DOUBLE PRECISION
         """)
-
-        # Motivo da saida fica no registro da execucao.
         conn.execute("""
             ALTER TABLE dry_run_executions
             ADD COLUMN IF NOT EXISTS exit_reason TEXT
         """)
 
-        # Preenche os niveis de protecao de posicoes antigas
-        # que ainda estejam abertas.
         conn.execute("""
             UPDATE dry_run_positions
             SET
                 stop_loss_price = entry_price * (1.0 - %s),
                 take_profit_price = entry_price * (1.0 + %s),
                 updated_at = NOW()
-            WHERE
-                stop_loss_price IS NULL
-                OR take_profit_price IS NULL
-        """, (
-            STOP_LOSS_PCT,
-            TAKE_PROFIT_PCT
-        ))
+            WHERE stop_loss_price IS NULL OR take_profit_price IS NULL
+        """, (STOP_LOSS_PCT, TAKE_PROFIT_PCT))
 
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_dry_run_executions_asset_time
             ON dry_run_executions(asset, executed_at DESC)
         """)
 
+        # Sinais aguardam a abertura do proximo candle. Persistencia permite
+        # recuperar pendencias depois de reinicializacoes do servico.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dry_run_pending_signals (
+                id BIGSERIAL PRIMARY KEY,
+                asset TEXT NOT NULL,
+                side TEXT NOT NULL,
+                strategy TEXT,
+                regime TEXT,
+                signal_time BIGINT NOT NULL,
+                diagnostics JSONB NOT NULL DEFAULT '{}'::jsonb,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                next_candle_time BIGINT,
+                execution_order_id BIGINT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE(asset, signal_time, side)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_dry_run_pending_status
+            ON dry_run_pending_signals(status, asset, signal_time)
+        """)
 
-def fetch_closed_candles(asset):
+        # Controle independente por ativo: candle de sinal e candle de
+        # protecao ja processados.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dry_run_scan_state (
+                asset TEXT PRIMARY KEY,
+                last_signal_time BIGINT,
+                last_protection_time BIGINT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
 
+
+def fetch_candle_data(asset):
+    """
+    Retorna candles fechados e o candle corrente da Kraken.
+    O candle corrente e usado somente para obter sua abertura (open).
+    """
     rows = public_exchange.fetch_ohlcv(
         f"{asset}/USD",
         timeframe=TIMEFRAME,
-        limit=500
+        limit=CANDLE_LIMIT
     )
+    if not rows or len(rows) < 2:
+        raise ValueError("candles_insuficientes_ou_indisponiveis")
 
-    # Descarta o candle ainda aberto.
-    if len(rows) > 1:
-        rows = rows[:-1]
-
-    return [
+    normalized = [
         {
             "time": int(row[0] / 1000),
-            "open": float(row[1]),
-            "high": float(row[2]),
-            "low": float(row[3]),
-            "close": float(row[4]),
-            "volume": float(row[5])
+            "open": finite_positive(row[1], "candle_open"),
+            "high": finite_positive(row[2], "candle_high"),
+            "low": finite_positive(row[3], "candle_low"),
+            "close": finite_positive(row[4], "candle_close"),
+            "volume": max(0.0, float(row[5] or 0.0))
         }
         for row in rows
     ]
 
+    # O ultimo candle retornado pela Kraken e tratado como corrente.
+    closed = normalized[:-1]
+    current = normalized[-1]
+
+    if not closed:
+        raise ValueError("nenhum_candle_fechado_disponivel")
+
+    return closed, current
+
+
+def fetch_closed_candles(asset):
+    """Compatibilidade com chamadas antigas dentro deste modulo."""
+    closed, _ = fetch_candle_data(asset)
+    return closed
+
 
 def fetch_reference_price(asset, side):
     """
-    Consulta cotacao publica atual.
-
-    COMPRA utiliza ask.
-    VENDA utiliza bid.
-
-    Nao usa fallback para last, pois isso poderia produzir
-    uma execucao com preco inadequado para o lado da operacao.
-
-    Bloqueia cotacoes sem timestamp ou fora da janela
-    de atualidade definida.
+    Cotacao publica atual. Mantida para diagnostico/compatibilidade,
+    mas as entradas e protecoes deste scanner usam abertura/OHLC.
     """
-
-    ticker = public_exchange.fetch_ticker(
-        f"{asset}/USD"
-    )
-
-    if side == "COMPRA":
-        candidate = ticker.get("ask")
-    elif side == "VENDA":
-        candidate = ticker.get("bid")
-    else:
+    ticker = public_exchange.fetch_ticker(f"{asset}/USD")
+    candidate = ticker.get("ask") if side == "COMPRA" else ticker.get("bid")
+    if side not in ("COMPRA", "VENDA"):
         raise ValueError("lado_de_cotacao_invalido")
 
-    price = finite_positive(
-        candidate,
-        "preco_publico"
-    )
-
+    price = finite_positive(candidate, "preco_publico")
     ticker_timestamp = ticker.get("timestamp")
-
     if ticker_timestamp is None:
-        raise ValueError(
-            "cotacao_sem_timestamp_execucao_bloqueada"
-        )
+        raise ValueError("cotacao_sem_timestamp_execucao_bloqueada")
 
-    timestamp_ms = finite_positive(
-        ticker_timestamp,
-        "timestamp_cotacao"
-    )
-
-    quote_datetime = datetime.fromtimestamp(
-        timestamp_ms / 1000,
-        tz=timezone.utc
-    )
-
-    now = datetime.now(timezone.utc)
-
-    age_seconds = (
-        now - quote_datetime
-    ).total_seconds()
+    timestamp_ms = finite_positive(ticker_timestamp, "timestamp_cotacao")
+    quote_datetime = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    age_seconds = (datetime.now(timezone.utc) - quote_datetime).total_seconds()
 
     if age_seconds > MAX_QUOTE_AGE_SECONDS:
-        raise ValueError(
-            "cotacao_publica_desatualizada"
-        )
-
+        raise ValueError("cotacao_publica_desatualizada")
     if age_seconds < -MAX_FUTURE_QUOTE_SECONDS:
-        raise ValueError(
-            "timestamp_cotacao_invalido_no_futuro"
-        )
+        raise ValueError("timestamp_cotacao_invalido_no_futuro")
 
     return {
         "price": price,
@@ -444,45 +359,16 @@ def fetch_reference_price(asset, side):
 
 
 def calculate_execution_price(reference_price, side):
-    """
-    Aplica slippage adverso explicito ao preco de referencia.
-    """
-
-    reference_price = finite_positive(
-        reference_price,
-        "preco_referencia"
-    )
-
+    reference_price = finite_positive(reference_price, "preco_referencia")
     if side == "COMPRA":
-        return reference_price * (
-            1.0 + DRY_RUN_SLIPPAGE_RATE
-        )
-
+        return reference_price * (1.0 + DRY_RUN_SLIPPAGE_RATE)
     if side == "VENDA":
-        return reference_price * (
-            1.0 - DRY_RUN_SLIPPAGE_RATE
-        )
-
-    raise ValueError(
-        "lado_de_execucao_invalido"
-    )
+        return reference_price * (1.0 - DRY_RUN_SLIPPAGE_RATE)
+    raise ValueError("lado_de_execucao_invalido")
 
 
-def calculate_realized_pnl(
-    exit_notional_usd,
-    exit_fee_usd,
-    cost_basis_usd,
-    entry_fee_usd
-):
-    """
-    PnL liquido estimado.
-
-    Desconta:
-    - custo da compra;
-    - taxa da compra;
-    - taxa da venda.
-    """
-
+def calculate_realized_pnl(exit_notional_usd, exit_fee_usd,
+                            cost_basis_usd, entry_fee_usd):
     return (
         float(exit_notional_usd)
         - float(exit_fee_usd)
@@ -492,10 +378,8 @@ def calculate_realized_pnl(
 
 
 def serialize_position(position):
-
     if not position:
         return None
-
     return {
         "asset": position["asset"],
         "symbol": position["symbol"],
@@ -510,297 +394,188 @@ def serialize_position(position):
     }
 
 
-def get_open_position(asset):
+def evaluate_position_protection_ohlc(position, candle):
     """
-    Leitura simples da posicao aberta.
+    Avalia uma posicao comprada pelo OHLC de um candle fechado.
 
-    A execucao efetiva continua protegida por advisory lock
-    e FOR UPDATE dentro de execute_simulated_trade().
+    Gap no stop: usa a abertura se ela estiver abaixo do stop.
+    Gap no alvo: usa a abertura se ela estiver acima do alvo.
+    Se stop e alvo forem tocados no mesmo candle, stop vence.
     """
-
-    with db_connection() as conn:
-
-        return conn.execute("""
-            SELECT *
-            FROM dry_run_positions
-            WHERE asset = %s
-        """, (
-            asset,
-        )).fetchone()
-
-
-def evaluate_position_protection(position, current_bid):
-    """
-    Verifica stop-loss e take-profit usando a cotacao bid.
-
-    O stop tem prioridade caso uma posicao esteja com niveis
-    inconsistentes ou ambos os limites sejam ultrapassados.
-
-    Esta verificacao usa cotacao pontual, nao OHLC intrabar.
-    """
-
     if not position:
         return None
 
-    bid = finite_positive(
-        current_bid,
-        "cotacao_bid"
-    )
+    stop = finite_positive(position.get("stop_loss_price"), "stop_loss_price")
+    target = finite_positive(position.get("take_profit_price"), "take_profit_price")
 
-    stop_price = position.get("stop_loss_price")
-    target_price = position.get("take_profit_price")
+    open_price = finite_positive(candle["open"], "candle_open")
+    high = finite_positive(candle["high"], "candle_high")
+    low = finite_positive(candle["low"], "candle_low")
 
-    if stop_price is None or target_price is None:
-        raise ValueError(
-            "posicao_sem_niveis_de_protecao"
-        )
+    if high < low or open_price > high or open_price < low:
+        raise ValueError("ohlc_inconsistente")
 
-    stop_price = finite_positive(
-        stop_price,
-        "stop_loss_price"
-    )
+    stop_hit = low <= stop
+    target_hit = high >= target
 
-    target_price = finite_positive(
-        target_price,
-        "take_profit_price"
-    )
-
-    # Prioridade conservadora do stop.
-    if bid <= stop_price:
+    if stop_hit:
+        trigger_price = open_price if open_price <= stop else stop
         return {
             "triggered": True,
             "reason": "STOP_LOSS",
-            "trigger_price": stop_price,
-            "observed_bid": bid
+            "trigger_price": trigger_price,
+            "stop_loss_price": stop,
+            "take_profit_price": target,
+            "candle_time": int(candle["time"]),
+            "candle_open": open_price,
+            "candle_high": high,
+            "candle_low": low,
+            "both_levels_touched": bool(target_hit),
+            "execution_assumption": "stop_priority_conservative_ohlc"
         }
 
-    if bid >= target_price:
+    if target_hit:
+        trigger_price = open_price if open_price >= target else target
         return {
             "triggered": True,
             "reason": "TAKE_PROFIT",
-            "trigger_price": target_price,
-            "observed_bid": bid
+            "trigger_price": trigger_price,
+            "stop_loss_price": stop,
+            "take_profit_price": target,
+            "candle_time": int(candle["time"]),
+            "candle_open": open_price,
+            "candle_high": high,
+            "candle_low": low,
+            "both_levels_touched": False,
+            "execution_assumption": "target_level_or_favorable_gap_open"
         }
 
     return {
         "triggered": False,
         "reason": None,
         "trigger_price": None,
-        "observed_bid": bid
+        "candle_time": int(candle["time"]),
+        "candle_open": open_price,
+        "candle_high": high,
+        "candle_low": low
     }
 
 
+def get_open_position(asset):
+    with db_connection() as conn:
+        return conn.execute("""
+            SELECT * FROM dry_run_positions WHERE asset = %s
+        """, (asset,)).fetchone()
+
+
 def execute_simulated_trade(
-    asset,
-    side,
-    strategy,
-    regime_name,
-    signal_time,
-    reference_price,
-    price_time,
-    diagnostics,
-    exit_reason=None
+    asset, side, strategy, regime_name, signal_time,
+    reference_price, price_time, diagnostics, exit_reason=None
 ):
     """
-    Executa contabilmente apenas no livro DRY-RUN.
-
-    COMPRA:
-    - abre uma posicao simulada;
-    - registra quantidade, preco e taxa;
-    - grava stop-loss e take-profit.
-
-    VENDA:
-    - exige posicao aberta;
-    - fecha integralmente a posicao;
-    - calcula PnL liquido estimado;
-    - registra o motivo da saida.
-
-    Nenhuma ordem e enviada a exchange.
+    Registra fill exclusivamente no banco DRY-RUN.
+    O preco de referencia e a abertura do candle seguinte para sinais,
+    ou o nivel OHLC conservador para stop/alvo.
     """
-
-    execution_price = calculate_execution_price(
-        reference_price,
-        side
-    )
+    reference_price = finite_positive(reference_price, "preco_referencia")
+    execution_price = calculate_execution_price(reference_price, side)
 
     report = dict(diagnostics or {})
-
     report["simulation"] = {
         "reference_price_time": price_time,
         "reference_price": reference_price,
         "execution_price": execution_price,
         "slippage_rate": DRY_RUN_SLIPPAGE_RATE,
         "fee_rate_per_side": FEE_RATE,
-        "execution_model": "simulated_immediate_fill",
+        "execution_model": "next_candle_open_or_conservative_ohlc",
         "real_exchange_order_sent": False,
         "exit_reason": exit_reason
     }
 
-    report_json = json.dumps(
-        safe_json(report),
-        ensure_ascii=False,
-        allow_nan=False,
-        default=str
-    )
-
     with db_connection() as conn:
-
-        # Bloqueio transacional por ativo.
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             (f"autotrader_dry_run:{asset}",)
         )
 
-        existing_order = conn.execute("""
-            SELECT id
-            FROM dry_run_orders
-            WHERE asset = %s
-              AND signal_time = %s
-              AND side = %s
+        existing = conn.execute("""
+            SELECT id FROM dry_run_orders
+            WHERE asset = %s AND signal_time = %s AND side = %s
             LIMIT 1
-        """, (
-            asset,
-            signal_time,
-            side
-        )).fetchone()
+        """, (asset, signal_time, side)).fetchone()
 
-        if existing_order:
+        if existing:
             return {
                 "status": "ALREADY_RECORDED",
                 "reason": "sinal_deste_candle_ja_registrado"
             }
 
         position = conn.execute("""
-            SELECT *
-            FROM dry_run_positions
-            WHERE asset = %s
-            FOR UPDATE
-        """, (
-            asset,
-        )).fetchone()
+            SELECT * FROM dry_run_positions
+            WHERE asset = %s FOR UPDATE
+        """, (asset,)).fetchone()
 
         if side == "COMPRA" and position:
-
             return {
                 "status": "POSITION_ALREADY_OPEN",
                 "reason": "ja_existe_posicao_dry_run_aberta",
                 "position": serialize_position(position)
             }
-
         if side == "VENDA" and not position:
-
             return {
                 "status": "NO_OPEN_POSITION",
                 "reason": "venda_bloqueada_sem_posicao_dry_run"
             }
 
         if side == "COMPRA":
-
             requested_usd = DRY_RUN_MAX_ORDER_USD
-
-            quantity = (
-                requested_usd / execution_price
-            )
-
-            notional_usd = (
-                quantity * execution_price
-            )
-
-            fee_usd = (
-                notional_usd * FEE_RATE
-            )
-
+            quantity = requested_usd / execution_price
+            notional_usd = quantity * execution_price
+            fee_usd = notional_usd * FEE_RATE
             realized_pnl = None
-
-            stop_loss_price = (
-                execution_price * (1.0 - STOP_LOSS_PCT)
-            )
-
-            take_profit_price = (
-                execution_price * (1.0 + TAKE_PROFIT_PCT)
-            )
-
+            stop_loss_price = execution_price * (1.0 - STOP_LOSS_PCT)
+            take_profit_price = execution_price * (1.0 + TAKE_PROFIT_PCT)
             report["risk_management"] = {
                 "stop_loss_pct": STOP_LOSS_PCT,
                 "take_profit_pct": TAKE_PROFIT_PCT,
                 "stop_loss_price": stop_loss_price,
                 "take_profit_price": take_profit_price
             }
-
-            report_json = json.dumps(
-                safe_json(report),
-                ensure_ascii=False,
-                allow_nan=False,
-                default=str
-            )
-
-        else:
-
-            quantity = finite_positive(
-                position["quantity"],
-                "quantidade_posicao"
-            )
-
-            notional_usd = (
-                quantity * execution_price
-            )
-
+        elif side == "VENDA":
+            quantity = finite_positive(position["quantity"], "quantidade_posicao")
+            notional_usd = quantity * execution_price
             requested_usd = notional_usd
-
-            fee_usd = (
-                notional_usd * FEE_RATE
-            )
-
+            fee_usd = notional_usd * FEE_RATE
             realized_pnl = calculate_realized_pnl(
-                notional_usd,
-                fee_usd,
-                position["cost_basis_usd"],
-                position["entry_fee_usd"]
+                notional_usd, fee_usd,
+                position["cost_basis_usd"], position["entry_fee_usd"]
             )
-
             stop_loss_price = None
             take_profit_price = None
+        else:
+            raise ValueError("lado_de_execucao_invalido")
+
+        report_json = json_dump(report)
 
         row = conn.execute("""
             INSERT INTO dry_run_orders(
-                asset,
-                symbol,
-                side,
-                strategy,
-                regime,
-                requested_usd,
-                estimated_quantity,
-                reference_price,
-                estimated_fee_usd,
-                signal_time,
-                status,
-                report
+                asset, symbol, side, strategy, regime,
+                requested_usd, estimated_quantity, reference_price,
+                estimated_fee_usd, signal_time, status, report
             )
             VALUES(
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                'SIMULATED_EXECUTED',
-                %s::jsonb
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                'SIMULATED_EXECUTED', %s::jsonb
             )
-            ON CONFLICT(asset, signal_time, side)
-            DO NOTHING
+            ON CONFLICT(asset, signal_time, side) DO NOTHING
             RETURNING id
         """, (
-            asset,
-            f"{asset}/USD",
-            side,
-            strategy,
-            regime_name,
-            requested_usd,
-            quantity,
-            reference_price,
-            fee_usd,
-            signal_time,
-            report_json
+            asset, f"{asset}/USD", side, strategy, regime_name,
+            requested_usd, quantity, reference_price, fee_usd,
+            signal_time, report_json
         )).fetchone()
 
         if not row:
-
             return {
                 "status": "ALREADY_RECORDED",
                 "reason": "sinal_deste_candle_ja_registrado"
@@ -810,175 +585,287 @@ def execute_simulated_trade(
 
         conn.execute("""
             INSERT INTO dry_run_executions(
-                order_id,
-                asset,
-                symbol,
-                side,
-                quantity,
-                execution_price,
-                notional_usd,
-                fee_usd,
-                slippage_rate,
-                realized_pnl_usd,
-                exit_reason
+                order_id, asset, symbol, side, quantity,
+                execution_price, notional_usd, fee_usd,
+                slippage_rate, realized_pnl_usd, exit_reason
             )
-            VALUES(
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s
-            )
+            VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
-            order_id,
-            asset,
-            f"{asset}/USD",
-            side,
-            quantity,
-            execution_price,
-            notional_usd,
-            fee_usd,
-            DRY_RUN_SLIPPAGE_RATE,
-            realized_pnl,
+            order_id, asset, f"{asset}/USD", side, quantity,
+            execution_price, notional_usd, fee_usd,
+            DRY_RUN_SLIPPAGE_RATE, realized_pnl,
             exit_reason if side == "VENDA" else None
         ))
 
         if side == "COMPRA":
-
             conn.execute("""
                 INSERT INTO dry_run_positions(
-                    asset,
-                    symbol,
-                    quantity,
-                    entry_price,
-                    cost_basis_usd,
-                    entry_fee_usd,
-                    entry_order_id,
-                    stop_loss_price,
-                    take_profit_price
+                    asset, symbol, quantity, entry_price,
+                    cost_basis_usd, entry_fee_usd, entry_order_id,
+                    stop_loss_price, take_profit_price
                 )
-                VALUES(
-                    %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s
-                )
+                VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, (
-                asset,
-                f"{asset}/USD",
-                quantity,
-                execution_price,
-                notional_usd,
-                fee_usd,
-                order_id,
-                stop_loss_price,
-                take_profit_price
+                asset, f"{asset}/USD", quantity, execution_price,
+                notional_usd, fee_usd, order_id,
+                stop_loss_price, take_profit_price
             ))
-
         else:
-
             conn.execute("""
-                DELETE FROM dry_run_positions
-                WHERE asset = %s
-            """, (
-                asset,
-            ))
+                DELETE FROM dry_run_positions WHERE asset = %s
+            """, (asset,))
 
     return {
         "status": "SIMULATED_EXECUTED",
         "order_id": order_id,
         "side": side,
-        "requested_usd": round(
-            requested_usd,
-            8
-        ),
+        "requested_usd": round(requested_usd, 8),
         "executed_quantity": quantity,
         "reference_price": reference_price,
         "execution_price": execution_price,
-        "notional_usd": round(
-            notional_usd,
-            8
-        ),
-        "estimated_fee_usd": round(
-            fee_usd,
-            8
-        ),
-        "realized_pnl_usd": (
-            round(realized_pnl, 8)
-            if realized_pnl is not None
-            else None
-        ),
-        "exit_reason": (
-            exit_reason if side == "VENDA" else None
-        ),
-        "message": (
-            "Execucao contabilizada somente no livro DRY-RUN. "
-            "Nenhuma ordem real foi enviada."
-        )
+        "notional_usd": round(notional_usd, 8),
+        "estimated_fee_usd": round(fee_usd, 8),
+        "realized_pnl_usd": round(realized_pnl, 8) if realized_pnl is not None else None,
+        "exit_reason": exit_reason if side == "VENDA" else None,
+        "message": "Execucao contabilizada somente no livro DRY-RUN. Nenhuma ordem real foi enviada."
     }
+
+
+def get_scan_state(asset):
+    with db_connection() as conn:
+        row = conn.execute("""
+            SELECT * FROM dry_run_scan_state WHERE asset = %s
+        """, (asset,)).fetchone()
+        return row or {
+            "asset": asset,
+            "last_signal_time": None,
+            "last_protection_time": None
+        }
+
+
+def update_scan_state(asset, signal_time=None, protection_time=None):
+    with db_connection() as conn:
+        conn.execute("""
+            INSERT INTO dry_run_scan_state(
+                asset, last_signal_time, last_protection_time, updated_at
+            )
+            VALUES(%s, %s, %s, NOW())
+            ON CONFLICT(asset) DO UPDATE SET
+                last_signal_time = COALESCE(
+                    EXCLUDED.last_signal_time,
+                    dry_run_scan_state.last_signal_time
+                ),
+                last_protection_time = COALESCE(
+                    EXCLUDED.last_protection_time,
+                    dry_run_scan_state.last_protection_time
+                ),
+                updated_at = NOW()
+        """, (asset, signal_time, protection_time))
+
+
+def queue_signal(asset, side, strategy, regime_name, signal_time, diagnostics):
+    with db_connection() as conn:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            (f"autotrader_dry_run:{asset}",)
+        )
+        row = conn.execute("""
+            INSERT INTO dry_run_pending_signals(
+                asset, side, strategy, regime, signal_time, diagnostics, status
+            )
+            VALUES(%s, %s, %s, %s, %s, %s::jsonb, 'PENDING')
+            ON CONFLICT(asset, signal_time, side) DO NOTHING
+            RETURNING id
+        """, (
+            asset, side, strategy, regime_name,
+            signal_time, json_dump(diagnostics or {})
+        )).fetchone()
+        return row is not None
+
+
+def process_pending_signal(asset, available_candles):
+    """
+    Um sinal gerado no candle N só pode ser executado no open do primeiro
+    candle posterior a N. Se o scanner ficou parado por alguns candles,
+    usa a abertura do candle imediatamente seguinte, nunca a abertura atual.
+    """
+    with db_connection() as conn:
+        pending = conn.execute("""
+            SELECT * FROM dry_run_pending_signals
+            WHERE asset = %s AND status = 'PENDING'
+            ORDER BY signal_time ASC
+            LIMIT 1
+            FOR UPDATE
+        """, (asset,)).fetchone()
+
+        if not pending:
+            return None
+
+        next_candle = next(
+            (
+                candle for candle in available_candles
+                if int(candle["time"]) > int(pending["signal_time"])
+            ),
+            None
+        )
+
+        if next_candle is None:
+            return {
+                "status": "WAITING_NEXT_CANDLE",
+                "signal_time": pending["signal_time"]
+            }
+
+        next_time = int(next_candle["time"])
+        conn.execute("""
+            UPDATE dry_run_pending_signals
+            SET next_candle_time = %s, updated_at = NOW()
+            WHERE id = %s AND status = 'PENDING'
+        """, (next_time, pending["id"]))
+
+    diagnostics = pending["diagnostics"] or {}
+    result = execute_simulated_trade(
+        asset=asset,
+        side=pending["side"],
+        strategy=pending["strategy"],
+        regime_name=pending["regime"],
+        signal_time=int(pending["signal_time"]),
+        reference_price=float(next_candle["open"]),
+        price_time=datetime.fromtimestamp(
+            next_time, tz=timezone.utc
+        ).isoformat(),
+        diagnostics={
+            **(diagnostics if isinstance(diagnostics, dict) else {}),
+            "entry_timing": {
+                "signal_candle_time": int(pending["signal_time"]),
+                "execution_candle_time": next_time,
+                "execution_reference": "next_candle_open",
+                "is_historical_simulated_fill": True
+            }
+        },
+        exit_reason=(
+            "ADAPTIVE_SELL_SIGNAL"
+            if pending["side"] == "VENDA" else None
+        )
+    )
+
+    with db_connection() as conn:
+        conn.execute("""
+            UPDATE dry_run_pending_signals
+            SET status = %s,
+                execution_order_id = %s,
+                updated_at = NOW()
+            WHERE id = %s AND status = 'PENDING'
+        """, (
+            "EXECUTED" if result.get("status") == "SIMULATED_EXECUTED"
+            else "REJECTED",
+            result.get("order_id"),
+            pending["id"]
+        ))
+
+    return result
+
+
+def process_ohlc_protection(asset, latest_closed_candle):
+    position = get_open_position(asset)
+    if not position:
+        return None
+
+    candle_time = int(latest_closed_candle["time"])
+    opened_at = position["opened_at"]
+    opened_epoch = int(opened_at.timestamp()) if hasattr(opened_at, "timestamp") else 0
+
+    # Nao avaliar candles anteriores ou o proprio candle de entrada.
+    if candle_time <= opened_epoch:
+        return {
+            "status": "POSITION_TOO_NEW_FOR_CLOSED_CANDLE",
+            "candle_time": candle_time
+        }
+
+    state = get_scan_state(asset)
+    last_protection = state.get("last_protection_time")
+    if last_protection is not None and candle_time <= int(last_protection):
+        return {
+            "status": "PROTECTION_CANDLE_ALREADY_PROCESSED",
+            "candle_time": candle_time
+        }
+
+    protection = evaluate_position_protection_ohlc(
+        position, latest_closed_candle
+    )
+
+    # Marca o candle mesmo quando nao houve toque, evitando reprocessamento.
+    update_scan_state(asset, protection_time=candle_time)
+
+    if not protection or not protection["triggered"]:
+        return {
+            "status": "PROTECTION_NOT_TRIGGERED",
+            "candle_time": candle_time,
+            "ohlc": {
+                "open": latest_closed_candle["open"],
+                "high": latest_closed_candle["high"],
+                "low": latest_closed_candle["low"],
+                "close": latest_closed_candle["close"]
+            }
+        }
+
+    diagnostics = {
+        "risk_management": {
+            **protection,
+            "stop_loss_pct": STOP_LOSS_PCT,
+            "take_profit_pct": TAKE_PROFIT_PCT,
+            "slippage_rate": DRY_RUN_SLIPPAGE_RATE,
+            "fee_rate_per_side": FEE_RATE
+        }
+    }
+
+    return execute_simulated_trade(
+        asset=asset,
+        side="VENDA",
+        strategy="risk_management",
+        regime_name="protection_exit",
+        signal_time=candle_time,
+        reference_price=protection["trigger_price"],
+        price_time=datetime.fromtimestamp(
+            candle_time, tz=timezone.utc
+        ).isoformat(),
+        diagnostics=diagnostics,
+        exit_reason=protection["reason"]
+    )
 
 
 @router.get("/api/dry-run/status")
 def dry_run_status(
-    x_app_token: Optional[str] = Header(
-        default=None,
-        alias="X-App-Token"
-    )
+    x_app_token: Optional[str] = Header(default=None, alias="X-App-Token")
 ):
-
     require_token(x_app_token)
 
     with db_connection() as conn:
-
-        count = conn.execute("""
-            SELECT COUNT(*) AS total
-            FROM dry_run_orders
-        """).fetchone()["total"]
-
-        executed_count = conn.execute("""
-            SELECT COUNT(*) AS total
-            FROM dry_run_executions
-        """).fetchone()["total"]
-
+        count = conn.execute(
+            "SELECT COUNT(*) AS total FROM dry_run_orders"
+        ).fetchone()["total"]
+        executed_count = conn.execute(
+            "SELECT COUNT(*) AS total FROM dry_run_executions"
+        ).fetchone()["total"]
         pnl_row = conn.execute("""
-            SELECT COALESCE(
-                SUM(realized_pnl_usd),
-                0
-            ) AS realized_pnl
-            FROM dry_run_executions
-            WHERE side = 'VENDA'
+            SELECT COALESCE(SUM(realized_pnl_usd), 0) AS realized_pnl
+            FROM dry_run_executions WHERE side = 'VENDA'
         """).fetchone()
-
         positions = conn.execute("""
-            SELECT
-                asset,
-                symbol,
-                quantity,
-                entry_price,
-                cost_basis_usd,
-                entry_fee_usd,
-                stop_loss_price,
-                take_profit_price,
-                opened_at,
-                updated_at
-            FROM dry_run_positions
-            ORDER BY asset
+            SELECT asset, symbol, quantity, entry_price, cost_basis_usd,
+                   entry_fee_usd, stop_loss_price, take_profit_price,
+                   opened_at, updated_at
+            FROM dry_run_positions ORDER BY asset
         """).fetchall()
-
         recent = conn.execute("""
-            SELECT
-                id,
-                asset,
-                symbol,
-                side,
-                strategy,
-                regime,
-                requested_usd,
-                estimated_quantity,
-                reference_price,
-                estimated_fee_usd,
-                signal_time,
-                status,
-                created_at
-            FROM dry_run_orders
-            ORDER BY id DESC
-            LIMIT 10
+            SELECT id, asset, symbol, side, strategy, regime,
+                   requested_usd, estimated_quantity, reference_price,
+                   estimated_fee_usd, signal_time, status, created_at
+            FROM dry_run_orders ORDER BY id DESC LIMIT 10
         """).fetchall()
+        pending_count = conn.execute("""
+            SELECT COUNT(*) AS total FROM dry_run_pending_signals
+            WHERE status = 'PENDING'
+        """).fetchone()["total"]
 
     return {
         "app_version": APP_VERSION,
@@ -994,242 +881,173 @@ def dry_run_status(
         "take_profit_pct": TAKE_PROFIT_PCT,
         "total_records": count,
         "total_simulated_executions": executed_count,
-        "realized_pnl_usd": float(
-            pnl_row["realized_pnl"] or 0
-        ),
+        "pending_signals": pending_count,
+        "realized_pnl_usd": float(pnl_row["realized_pnl"] or 0),
         "open_positions": positions,
         "recent_orders": recent,
         "time": now_iso(),
         "note": (
-            "PnL realizado considera somente posicoes fechadas "
-            "pelo livro DRY-RUN. Stop-loss e take-profit sao "
-            "verificados durante as varreduras. Intencoes antigas "
-            "nao sao convertidas retroativamente em execucoes."
+            "Entradas adaptativas usam a abertura do candle seguinte. "
+            "Stop/alvo usam OHLC de candles fechados, com stop prioritario. "
+            "Precos OHLC sao referencias simuladas, nao fills reais."
         )
     }
 
 
 @router.post("/api/dry-run/scan")
 def dry_run_scan(
-    x_app_token: Optional[str] = Header(
-        default=None,
-        alias="X-App-Token"
-    )
+    x_app_token: Optional[str] = Header(default=None, alias="X-App-Token")
 ):
-
     require_token(x_app_token)
 
     results = []
     created = 0
-
-    config = EngineConfig(
-        fee_rate=FEE_RATE
-    )
+    config = EngineConfig(fee_rate=FEE_RATE)
 
     for asset in ASSETS:
-
         try:
+            closed_candles, current_candle = fetch_candle_data(asset)
 
-            candles = fetch_closed_candles(asset)
-
-            if len(candles) < 200:
-
+            if len(closed_candles) < MIN_CANDLES:
                 results.append({
                     "asset": asset,
                     "status": "SKIPPED",
                     "reason": "candles_insuficientes",
-                    "candles_received": len(candles),
-                    "minimum_required": 200
+                    "candles_received": len(closed_candles),
+                    "minimum_required": MIN_CANDLES
                 })
-
                 continue
 
-            signal_time = int(
-                candles[-1]["time"]
+            latest_closed = closed_candles[-1]
+            signal_time = int(latest_closed["time"])
+
+            # 1) Recupera sinal pendente e executa somente no open seguinte.
+            pending_result = process_pending_signal(
+                asset,
+                closed_candles + [current_candle]
             )
+            if pending_result and pending_result.get("status") == "SIMULATED_EXECUTED":
+                created += 1
 
-            # -------------------------------------------------
-            # 1. Verifica primeiro se existe posicao aberta.
-            # -------------------------------------------------
+            # 2) Protecao por OHLC do ultimo candle fechado.
+            # A protecao tem prioridade e encerra a posicao antes de novo sinal.
+            protection_result = process_ohlc_protection(asset, latest_closed)
+            if protection_result and protection_result.get("status") == "SIMULATED_EXECUTED":
+                created += 1
+                results.append({
+                    "asset": asset,
+                    "decision": "VENDA",
+                    "status": protection_result["status"],
+                    "protection": protection_result
+                })
+                continue
 
-            position = get_open_position(asset)
+            # Se ainda existe sinal pendente, nao cria outro sinal para o ativo.
+            with db_connection() as conn:
+                pending_exists = conn.execute("""
+                    SELECT 1 FROM dry_run_pending_signals
+                    WHERE asset = %s AND status = 'PENDING'
+                    LIMIT 1
+                """, (asset,)).fetchone()
 
-            protection = None
-            quote = None
+            if pending_exists:
+                results.append({
+                    "asset": asset,
+                    "status": "PENDING_NEXT_OPEN",
+                    "pending_execution": pending_result,
+                    "signal_candle_time": signal_time
+                })
+                continue
 
-            if position:
+            # 3) Uma decisao por candle fechado/ativo.
+            state = get_scan_state(asset)
+            last_signal_time = state.get("last_signal_time")
 
-                # Para fechar uma posicao, utiliza o BID.
-                quote = fetch_reference_price(
-                    asset,
-                    "VENDA"
-                )
+            if last_signal_time is not None and signal_time <= int(last_signal_time):
+                results.append({
+                    "asset": asset,
+                    "status": "CANDLE_ALREADY_PROCESSED",
+                    "signal_candle_time": signal_time,
+                    "last_processed_signal_time": int(last_signal_time),
+                    "pending_execution": pending_result
+                })
+                continue
 
-                protection = evaluate_position_protection(
-                    position,
-                    quote["price"]
-                )
-
-                # Stop e alvo possuem prioridade sobre o sinal.
-                if protection and protection["triggered"]:
-
-                    protection_diagnostics = {
-                        "risk_management": {
-                            "trigger": protection["reason"],
-                            "trigger_price": protection["trigger_price"],
-                            "observed_bid": protection["observed_bid"],
-                            "stop_loss_price": position["stop_loss_price"],
-                            "take_profit_price": position["take_profit_price"],
-                            "stop_loss_pct": STOP_LOSS_PCT,
-                            "take_profit_pct": TAKE_PROFIT_PCT,
-                            "quote_age_seconds": quote["quote_age_seconds"]
-                        }
-                    }
-
-                    execution = execute_simulated_trade(
-                        asset=asset,
-                        side="VENDA",
-                        strategy="risk_management",
-                        regime_name="protection_exit",
-                        signal_time=signal_time,
-                        reference_price=quote["price"],
-                        price_time=quote["price_time"],
-                        diagnostics=protection_diagnostics,
-                        exit_reason=protection["reason"]
-                    )
-
-                    if execution["status"] == "SIMULATED_EXECUTED":
-                        created += 1
-
-                    results.append({
-                        "asset": asset,
-                        "decision": "VENDA",
-                        "status": execution["status"],
-                        "protection_triggered": protection["reason"],
-                        **execution
-                    })
-
-                    continue
-
-            # -------------------------------------------------
-            # 2. Avalia o motor adaptativo 5.9.0.
-            # -------------------------------------------------
-
-            decision = adaptive_decision(
-                candles,
-                config
-            )
-
+            decision = adaptive_decision(closed_candles, config)
             if not isinstance(decision, dict):
-                raise ValueError(
-                    "resposta_motor_adaptativo_invalida"
-                )
+                raise ValueError("resposta_motor_adaptativo_invalida")
 
-            diagnostics = diagnostic_summary(
-                decision
-            )
+            diagnostics = diagnostic_summary(decision)
+            side = str(decision.get("decision", "NEUTRO")).upper()
 
-            side = str(
-                decision.get(
-                    "decision",
-                    "NEUTRO"
-                )
-            ).upper()
+            # Marca o candle mesmo sem sinal: o scanner nao reavalia o mesmo
+            # fechamento em cada chamada/minuto.
+            update_scan_state(asset, signal_time=signal_time)
 
-            # Exige aprovacao do motor adaptativo.
             if not decision.get("approved"):
-
                 results.append({
                     "asset": asset,
                     "status": "NOT_APPROVED",
                     "decision": side,
-                    "reason": decision.get(
-                        "reason",
-                        "estrategia_nao_aprovada"
-                    ),
-                    "position_protection_checked": bool(position),
+                    "reason": decision.get("reason", "estrategia_nao_aprovada"),
                     "diagnostics": diagnostics
                 })
-
                 continue
 
-            # Aprovacao do backtest nao significa sinal atual.
             if side not in ("COMPRA", "VENDA"):
-
                 results.append({
                     "asset": asset,
                     "status": "NO_SIGNAL",
                     "decision": side or "NEUTRO",
-                    "reason": decision.get(
-                        "reason",
-                        "sem_sinal_atual"
-                    ),
-                    "position_protection_checked": bool(position),
-                    "protection_triggered": False,
+                    "reason": decision.get("reason", "sem_sinal_atual"),
                     "diagnostics": diagnostics
                 })
-
                 continue
 
-            # -------------------------------------------------
-            # 3. Obtem cotacao adequada ao lado da operacao.
-            # -------------------------------------------------
-
-            if side == "VENDA" and position and quote:
-                # Reutiliza o BID ja consultado para protecao.
-                execution_quote = quote
-            else:
-                execution_quote = fetch_reference_price(
-                    asset,
-                    side
-                )
+            position = get_open_position(asset)
+            if side == "COMPRA" and position:
+                results.append({
+                    "asset": asset,
+                    "status": "POSITION_ALREADY_OPEN",
+                    "decision": side
+                })
+                continue
+            if side == "VENDA" and not position:
+                results.append({
+                    "asset": asset,
+                    "status": "NO_OPEN_POSITION",
+                    "decision": side,
+                    "reason": "venda_bloqueada_sem_posicao_dry_run"
+                })
+                continue
 
             regime_data = decision.get("regime")
+            regime_name = (
+                regime_data.get("regime")
+                if isinstance(regime_data, dict)
+                else str(regime_data or "")
+            )
 
-            if isinstance(regime_data, dict):
-                regime_name = regime_data.get("regime")
-            else:
-                regime_name = str(
-                    regime_data or ""
-                )
-
-            execution = execute_simulated_trade(
+            queued = queue_signal(
                 asset=asset,
                 side=side,
                 strategy=decision.get("strategy"),
                 regime_name=regime_name,
                 signal_time=signal_time,
-                reference_price=execution_quote["price"],
-                price_time=execution_quote["price_time"],
-                diagnostics={
-                    **diagnostics,
-                    "quote_age_seconds": execution_quote["quote_age_seconds"]
-                },
-                exit_reason=(
-                    "ADAPTIVE_SELL_SIGNAL"
-                    if side == "VENDA"
-                    else None
-                )
+                diagnostics=diagnostics
             )
-
-            if execution["status"] == "SIMULATED_EXECUTED":
-                created += 1
 
             results.append({
                 "asset": asset,
+                "status": "SIGNAL_QUEUED" if queued else "SIGNAL_ALREADY_QUEUED",
                 "decision": side,
-                "position_protection_checked": bool(position),
-                **execution,
+                "signal_time": signal_time,
+                "execution_rule": "next_candle_open",
                 "diagnostics": diagnostics
             })
 
         except Exception as exc:
-
-            logger.exception(
-                "Falha DRY-RUN para %s",
-                asset
-            )
-
+            logger.exception("Falha DRY-RUN para %s", asset)
             results.append({
                 "asset": asset,
                 "status": "ERROR",
@@ -1247,10 +1065,10 @@ def dry_run_scan(
         "results": results,
         "time": now_iso(),
         "warning": (
-            "Execucoes sao contabilizacoes internas simuladas; "
-            "nenhuma ordem real foi enviada a Kraken. "
-            "Stop-loss e take-profit dependem da cotacao publica "
-            "observada durante cada varredura."
+            "Todas as execucoes sao contabilizacoes internas. "
+            "Nenhuma ordem real foi enviada a Kraken. "
+            "A abertura seguinte e usada como fill historico simulado; "
+            "isso nao representa execucao em tempo real garantida."
         )
     }
 
@@ -1258,68 +1076,40 @@ def dry_run_scan(
 @router.get("/api/dry-run/history")
 def dry_run_history(
     limit: int = 50,
-    x_app_token: Optional[str] = Header(
-        default=None,
-        alias="X-App-Token"
-    )
+    x_app_token: Optional[str] = Header(default=None, alias="X-App-Token")
 ):
-
     require_token(x_app_token)
-
-    limit = max(
-        1,
-        min(int(limit), 100)
-    )
+    limit = max(1, min(int(limit), 100))
 
     with db_connection() as conn:
-
         rows = conn.execute("""
             SELECT
-                o.id,
-                o.asset,
-                o.symbol,
-                o.side,
-                o.strategy,
-                o.regime,
-                o.requested_usd,
-                o.estimated_quantity,
-                o.reference_price,
-                o.estimated_fee_usd,
-                o.signal_time,
-                o.status,
-                o.created_at,
-                o.report,
-                e.quantity AS executed_quantity,
-                e.execution_price,
-                e.notional_usd AS executed_notional_usd,
-                e.fee_usd AS executed_fee_usd,
-                e.slippage_rate,
-                e.realized_pnl_usd,
-                e.exit_reason,
-                e.executed_at
+                o.id, o.asset, o.symbol, o.side, o.strategy, o.regime,
+                o.requested_usd, o.estimated_quantity, o.reference_price,
+                o.estimated_fee_usd, o.signal_time, o.status, o.created_at,
+                o.report, e.quantity AS executed_quantity,
+                e.execution_price, e.notional_usd AS executed_notional_usd,
+                e.fee_usd AS executed_fee_usd, e.slippage_rate,
+                e.realized_pnl_usd, e.exit_reason, e.executed_at
             FROM dry_run_orders o
-            LEFT JOIN dry_run_executions e
-                ON e.order_id = o.id
+            LEFT JOIN dry_run_executions e ON e.order_id = o.id
             ORDER BY o.id DESC
             LIMIT %s
-        """, (
-            limit,
-        )).fetchall()
+        """, (limit,)).fetchall()
 
         positions = conn.execute("""
-            SELECT
-                asset,
-                symbol,
-                quantity,
-                entry_price,
-                cost_basis_usd,
-                entry_fee_usd,
-                stop_loss_price,
-                take_profit_price,
-                opened_at,
-                updated_at
-            FROM dry_run_positions
-            ORDER BY asset
+            SELECT asset, symbol, quantity, entry_price, cost_basis_usd,
+                   entry_fee_usd, stop_loss_price, take_profit_price,
+                   opened_at, updated_at
+            FROM dry_run_positions ORDER BY asset
+        """).fetchall()
+
+        pending = conn.execute("""
+            SELECT id, asset, side, strategy, regime, signal_time,
+                   status, next_candle_time, created_at, updated_at
+            FROM dry_run_pending_signals
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
         """).fetchall()
 
     return {
@@ -1330,11 +1120,11 @@ def dry_run_history(
         "count": len(rows),
         "orders": rows,
         "open_positions": positions,
+        "pending_signals": pending,
         "time": now_iso(),
         "note": (
-            "SIMULATED_INTENT representa somente registro historico "
-            "de intencao. SIMULATED_EXECUTED representa execucao "
-            "contabilizada no livro DRY-RUN, nunca uma ordem real. "
-            "exit_reason identifica saidas por stop, alvo ou sinal."
+            "SIMULATED_INTENT e historico de intencao; "
+            "SIMULATED_EXECUTED e execucao contabilizada no livro DRY-RUN. "
+            "Nenhuma ordem real e enviada."
         )
     }
