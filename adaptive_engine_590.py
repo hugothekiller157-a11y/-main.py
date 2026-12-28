@@ -13,7 +13,10 @@ Módulo exclusivamente analítico/simulador.
   forem tocados no mesmo candle.
 - Validação walk-forward com patrimônio composto e auditoria de trades.
 - A descoberta de oportunidades é separada da aprovação histórica.
-- Aprovação mais flexível, mas exige retorno acumulado positivo.
+- Critérios: mínimo 6 operações, 2 folds positivos de 3,
+  2 folds ativos de 3 e drawdown máximo de 12%.
+- Expectativa positiva obrigatória.
+- Retorno acumulado positivo NÃO é obrigatório.
 
 Compatibilidade pública mantida: EngineConfig, detect_regime,
 generate_strategy_signals, backtest_strategy, evaluate_strategies e
@@ -35,12 +38,12 @@ class EngineConfig:
     fee_rate: float = 0.0026
     slippage_rate: float = 0.0005
 
-    # Critérios de aprovação mais flexíveis.
+    # Critérios de aprovação atualizados.
     min_backtest_trades: int = 6
-    min_positive_folds: int = 1
+    min_positive_folds: int = 2
     min_active_folds: int = 2
 
-    max_drawdown_limit: float = 0.15
+    max_drawdown_limit: float = 0.12
     min_expectancy: float = 0.0
 
     stop_loss_pct: float = 0.02
@@ -960,7 +963,8 @@ def _walk_forward_evaluation(candles, signals, config):
     ) * 100
 
     # Critérios de aprovação.
-    # O retorno acumulado positivo é uma trava obrigatória.
+    # O retorno acumulado é calculado e informado,
+    # mas NÃO participa da aprovação.
     checks = {
         "enough_trades": (
             total_trades >= config.min_backtest_trades
@@ -976,9 +980,6 @@ def _walk_forward_evaluation(candles, signals, config):
         ),
         "positive_expectancy": (
             expectancy > config.min_expectancy
-        ),
-        "positive_total_return": (
-            total_return_pct > 0
         ),
     }
 
@@ -999,11 +1000,8 @@ def _walk_forward_evaluation(candles, signals, config):
     elif not checks["acceptable_drawdown"]:
         reason = "drawdown_acima_do_limite"
 
-    elif not checks["positive_expectancy"]:
-        reason = "expectancy_insuficiente"
-
     else:
-        reason = "retorno_acumulado_insuficiente"
+        reason = "expectancy_insuficiente"
 
     return {
         "approved": approved,
@@ -1017,6 +1015,7 @@ def _walk_forward_evaluation(candles, signals, config):
         "max_fold_drawdown_pct": round(max_fold_dd, 4),
         "drawdown_method": "curva_composta",
         "total_return_pct": round(total_return_pct, 4),
+        "positive_total_return_observed": total_return_pct > 0,
         "expectancy": round(expectancy, 8),
         "profit_factor": round(profit_factor, 4),
         "equity_curve": combined_curve,
@@ -1088,6 +1087,10 @@ def evaluate_strategies(candles, config=None):
             "positive_folds": wf.get("positive_folds", 0),
             "folds_with_trades": wf.get("folds_with_trades", 0),
             "total_return_pct": wf.get("total_return_pct", 0.0),
+            "positive_total_return_observed": wf.get(
+                "positive_total_return_observed",
+                False,
+            ),
             "max_drawdown_pct": wf["max_drawdown_pct"],
             "max_fold_drawdown_pct": wf.get(
                 "max_fold_drawdown_pct",
@@ -1147,7 +1150,7 @@ def evaluate_strategies(candles, config=None):
                 config.max_drawdown_limit * 100
             ),
             "minimum_expectancy": config.min_expectancy,
-            "require_positive_total_return": True,
+            "require_positive_total_return": False,
         },
     }
 
